@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { $ } from "bun";
 import { buildPrefix } from "../db/dumper";
 import { findLatestBackup, listRootBackups } from "../db/restorer";
-import { dockerExecArgs, n8nImportScript, runDocker } from "../docker";
+import { type ContainerInfo, dockerExecArgs, n8nImportScript, runDocker } from "../docker";
 import { copyPrivateFile, writePrivateFile, writePrivateStream } from "../files";
 import { getStreamFromStorage, type StorageAdapter } from "../storage";
 import { type N8nManifest, resolveN8nContainer } from "./dumper";
@@ -17,7 +17,7 @@ export interface N8nRestoreOptions {
     sourceBaseDir?: string;
     /** Explicit local filesystem archive path (bypasses `storage`). */
     directFilePath?: string;
-    container?: string;
+    container?: string | ContainerInfo;
     user?: string;
     file?: string;
     latest?: boolean;
@@ -198,14 +198,14 @@ export async function restoreN8n(opts: N8nRestoreOptions): Promise<N8nRestoreExe
         const credPath = opts.only === "workflows" ? undefined : join(stagingDir, "credentials.json");
 
         const counts = await importN8nData({
-            container,
+            container: container.id,
             user: opts.user,
             workflowsJsonPath: wfPath,
             credentialsJsonPath: credPath,
         });
 
         return {
-            container,
+            container: container.name,
             source: sourceDesc,
             workflowsCount: counts.workflowsCount,
             credentialsCount: counts.credentialsCount,

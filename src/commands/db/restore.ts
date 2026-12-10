@@ -1,10 +1,12 @@
 import { type Command, Option } from "commander";
 import { APP_CONFIG } from "../../config";
+import { resolveDbContainer } from "../../db/client";
 import { executeRestore, prepareRestoreSqlStream } from "../../db/restorer";
 import { type OutputFormat, reportRestore } from "../../reporter";
 import { getStreamFromStorage, LocalStorage, S3Storage, type StorageReadStream } from "../../storage";
 import { confirmAction, ensureDbConfig, getCliContext, requireS3Profile } from "../context";
 import {
+    DB_CONTAINER_HELP,
     collectBackups,
     formatLocalPathSource,
     formatStorageKeySource,
@@ -28,7 +30,7 @@ export function registerDbRestoreCommands(dbCmd: Command): void {
         .option("--file <key>", "Explicit backup S3 key to restore [Optional]")
         .option("--list", "List available backups in S3 matching the prefix and exit [Optional flag]")
         .option("--database <name>", "Override target database name on the destination server [Optional, fallback: [db.<label>].database]")
-        .option("-c, --container <name>", "Run the native restore client via docker exec in this container [Optional]")
+        .option("-c, --container <selector>", DB_CONTAINER_HELP)
         .option("-y, --yes", "Skip interactive safety confirmation [Optional flag, recommended for cron/n8n]")
         .addOption(new Option("--format <format>", "Output reporting format").choices(["markdown", "json", "text"]).default("markdown"))
         .addHelpText(
@@ -121,6 +123,7 @@ Examples:
                     process.exit(1);
                 }
 
+                const container = await resolveDbContainer(tgt, opts.container);
                 let targetKey: string;
                 if (opts.file) {
                     targetKey = opts.file;
@@ -161,7 +164,7 @@ Examples:
                     "RESTORE Database from S3 (OVERWRITES TARGET DATA)",
                     [
                         `Target Engine: ${tgt.host}:${tgt.port} (${tgt.database})`,
-                        `Container:     ${opts.container ?? tgt.container ?? "none (native database client)"}`,
+                        `Container:     ${container?.name ?? "native database client"}`,
                         `Source Backup: ${sourceDescription}`,
                         ...(sizeMb !== undefined ? [`Size:          ${sizeMb} MB`] : []),
                     ],
@@ -180,7 +183,7 @@ Examples:
                         targetDb: tgt,
                         sqlStream: preparedStream,
                         localDir: ctx.settings.backup_s3.tmp_dir,
-                        container: opts.container,
+                        container,
                     });
                 } catch (err) {
                     reportRestore(
@@ -224,7 +227,7 @@ Examples:
         .option("--file <key-or-path>", "Explicit backup filename or local file path to restore [Optional]")
         .option("--list", "List available backups in folder matching the prefix and exit [Optional flag]")
         .option("--database <name>", "Override target database name on the destination server [Optional, fallback: [db.<label>].database]")
-        .option("-c, --container <name>", "Run the native restore client via docker exec in this container [Optional]")
+        .option("-c, --container <selector>", DB_CONTAINER_HELP)
         .option("-y, --yes", "Skip interactive safety confirmation [Optional flag, recommended for cron/n8n]")
         .addOption(new Option("--format <format>", "Output reporting format").choices(["markdown", "json", "text"]).default("markdown"))
         .addHelpText(
@@ -321,6 +324,7 @@ Examples:
                     process.exit(1);
                 }
 
+                const container = await resolveDbContainer(tgt, opts.container);
                 let sourceStream: StorageReadStream;
                 let sourceDescription: string;
 
@@ -378,7 +382,7 @@ Examples:
                     "RESTORE Database from Folder (OVERWRITES TARGET DATA)",
                     [
                         `Target Engine: ${tgt.host}:${tgt.port} (${tgt.database})`,
-                        `Container:     ${opts.container ?? tgt.container ?? "none (native database client)"}`,
+                        `Container:     ${container?.name ?? "native database client"}`,
                         `Source Backup: ${sourceDescription}`,
                         ...(sizeMb !== undefined ? [`Size:          ${sizeMb} MB`] : []),
                     ],
@@ -397,7 +401,7 @@ Examples:
                         targetDb: tgt,
                         sqlStream: preparedStream,
                         localDir: baseDir ?? APP_CONFIG.defaultTmpDir,
-                        container: opts.container,
+                        container,
                     });
                 } catch (err) {
                     reportRestore(

@@ -5,6 +5,7 @@ import { type OutputFormat, reportN8nRestore } from "../../reporter";
 import { LocalStorage, S3Storage } from "../../storage";
 import { confirmAction, getCliContext, requireS3Profile } from "../context";
 import {
+    N8N_CONTAINER_HELP,
     collectBackups,
     formatLocalPathSource,
     formatStorageKeySource,
@@ -24,7 +25,7 @@ export function registerN8nRestoreCommands(n8nCmd: Command): void {
         .option("--file <key>", "Explicit backup S3 key to restore [Optional]")
         .option("--list", "List available backups in S3 matching the prefix and exit [Optional flag]")
         .option("--user <uid-or-name>", "User inside the n8n container (defaults to its configured user)")
-        .option("-c, --container <name>", "Docker container running n8n [Optional, fallback: [backup_n8n].container or auto-detected]")
+        .option("-c, --container <selector>", N8N_CONTAINER_HELP)
         .addOption(new Option("--only <scope>", "Restore only workflows or credentials").choices(["workflows", "credentials"]))
         .option("--tmp-dir <path>", "Local temporary staging directory [Optional, fallback: [backup_n8n].tmp_dir]")
         .option("-y, --yes", "Skip interactive safety confirmation [Optional flag]")
@@ -32,7 +33,7 @@ export function registerN8nRestoreCommands(n8nCmd: Command): void {
         .addHelpText(
             "after",
             `
-Examples:
+Examples (using [backup_n8n].container unless --container is supplied):
   # List available n8n backups in S3:
   $ opsync n8n restore-s3 --list
 
@@ -116,7 +117,7 @@ Examples:
                 confirmAction(
                     "n8n restore",
                     [
-                        `Container: ${container}`,
+                        `Container: ${container.name}`,
                         `Source: ${sourceDesc}`,
                         `Scope: ${opts.only ?? "workflows & credentials"}`,
                     ],
@@ -156,7 +157,7 @@ Examples:
                         {
                             status: "error",
                             service: "n8n",
-                            container,
+                            container: container.name,
                             source: sourceDesc,
                             durationMs: Date.now() - start,
                             error: String(err),
@@ -178,7 +179,7 @@ Examples:
         .option("--file <key-or-path>", "Explicit backup archive filename or local file path to restore [Optional]")
         .option("--list", "List available n8n backups in folder matching the prefix and exit [Optional flag]")
         .option("--user <uid-or-name>", "User inside the n8n container (defaults to its configured user)")
-        .option("-c, --container <name>", "Docker container running n8n [Optional, fallback: [backup_n8n].container or auto-detected]")
+        .option("-c, --container <selector>", N8N_CONTAINER_HELP)
         .addOption(new Option("--only <scope>", "Restore only workflows or credentials").choices(["workflows", "credentials"]))
         .option("--tmp-dir <path>", "Local temporary staging directory [Optional, fallback: [backup_n8n].tmp_dir]")
         .option("-y, --yes", "Skip interactive safety confirmation [Optional flag]")
@@ -186,7 +187,7 @@ Examples:
         .addHelpText(
             "after",
             `
-Examples:
+Examples (using [backup_n8n].container unless --container is supplied):
   # List available n8n backups in a folder:
   $ opsync n8n restore-folder --dir ./backups/n8n --list
 
@@ -288,7 +289,7 @@ Examples:
                 confirmAction(
                     "n8n restore from folder",
                     [
-                        `Container: ${container}`,
+                        `Container: ${container.name}`,
                         `Source: ${sourceDesc}`,
                         `Scope: ${opts.only ?? "workflows & credentials"}`,
                     ],
@@ -329,7 +330,7 @@ Examples:
                         {
                             status: "error",
                             service: "n8n",
-                            container,
+                            container: container.name,
                             source: sourceDesc,
                             durationMs: Date.now() - start,
                             error: String(err),

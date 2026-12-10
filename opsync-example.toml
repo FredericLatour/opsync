@@ -55,7 +55,8 @@ port = 5432
 database = "example"
 user = "backup_user"
 password = "replace-me"
-# container = "my-postgres-container"
+# Optional client container name, ID, or * pattern. Omit to run the client on the host.
+# container = "postgres.*"
 
 # ── S3-compatible storage ─────────────────────────────────────────────────────
 # Each [s3.<label>] block defines an S3-compatible storage target.
@@ -147,8 +148,9 @@ prefix = "n8n"
 # Local staging directory for temporary archive packaging before upload.
 tmp_dir = "/tmp/opsync"
 
-# Optional container name override (if omitted, detects a unique running n8n container)
-# container = "n8n"
+# Required for n8n backups and restores unless --container is supplied.
+# Set a name, ID, or * pattern matching exactly one running container.
+container = "n8n.*"
 
 # Optional user override; default is the container configured user.
 # user = "1000:1000"

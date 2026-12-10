@@ -4,6 +4,11 @@ import { assertSafePathSegment } from "../files";
 import type { OutputFormat } from "../reporter";
 import type { StorageAdapter } from "../storage";
 
+export const DB_CONTAINER_HELP =
+    "Run the database client in a running container by name, ID, or quoted * glob (defaults to [db.<label>].container)";
+export const N8N_CONTAINER_HELP =
+    "Running n8n container name, ID, or quoted * glob (required for backups and restores unless set in [backup_n8n].container)";
+
 export function resolveRestorePrefix(filePrefix: string | undefined, fallbackName: string): string {
     if (filePrefix === "") return "";
     return buildPrefix({ filePrefix, database: fallbackName });

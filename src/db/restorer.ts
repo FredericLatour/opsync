@@ -1,10 +1,11 @@
 import { PassThrough, Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
 import type { DbConfig } from "../config";
+import type { ContainerInfo } from "../docker";
 import { assertSafePathSegment } from "../files";
 import { backupFilenamePattern } from "../rolling";
 import type { StorageAdapter } from "../storage";
-import { buildRestoreCommand, type DatabaseDialect, runDatabaseCommand, streamDatabaseRestore } from "./client";
+import { buildRestoreCommand, type DatabaseDialect, resolveDbContainer, runDatabaseCommand, streamDatabaseRestore } from "./client";
 
 export interface BackupFileEntry {
     key: string;
@@ -20,7 +21,7 @@ export interface RestoreExecutionOptions {
     /** Streamed SQL bytes (already prepared). Mutually exclusive with `sqlData`. */
     sqlStream?: ReadableStream<Uint8Array>;
     localDir?: string;
-    container?: string;
+    container?: string | ContainerInfo;
 }
 
 const MYSQL_RESTORE_HEADER = new TextEncoder().encode(
@@ -236,7 +237,8 @@ export function prepareRestoreSqlStream(
 
 /** Execute the selected native importer; input already has any backend-specific preparation. */
 export async function executeRestore(opts: RestoreExecutionOptions): Promise<void> {
-    const plan = buildRestoreCommand(opts.targetDb, opts.container);
+    const container = await resolveDbContainer(opts.targetDb, opts.container);
+    const plan = buildRestoreCommand(opts.targetDb, container?.id);
     if (opts.sqlStream) {
         await streamDatabaseRestore(plan, opts.sqlStream);
         return;

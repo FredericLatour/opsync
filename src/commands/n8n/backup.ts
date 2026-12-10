@@ -7,6 +7,7 @@ import { type N8nBackupResult, type OutputFormat, reportN8n } from "../../report
 import { applyRolling } from "../../rolling";
 import { LocalStorage, putFileToStorage, S3Storage } from "../../storage";
 import { getCliContext, requireS3Profile } from "../context";
+import { N8N_CONTAINER_HELP } from "../shared";
 
 export function registerN8nBackupCommands(n8nCmd: Command): void {
     n8nCmd
@@ -17,7 +18,7 @@ export function registerN8nBackupCommands(n8nCmd: Command): void {
         .option("--file-prefix <prefix>", "Override the export filename prefix [Optional, default: 'n8n_']")
         .option("--tmp-dir <path>", "Local temporary staging directory [Optional, fallback: [backup_n8n].tmp_dir]")
         .option("--user <uid-or-name>", "User inside the n8n container (defaults to its configured user)")
-        .option("-c, --container <name>", "Docker container running n8n [Optional, fallback: [backup_n8n].container or auto-detected]")
+        .option("-c, --container <selector>", N8N_CONTAINER_HELP)
         .option("--no-gzip", "Do not compress the backup archive with gzip (outputs .tar instead of .tar.gz)")
         .option("--rolling", "Enable daily/monthly rolling retention policy [Optional flag, default: false]", false)
         .option("--decrypted", "Export credentials in decrypted format [Optional flag, default: encrypted]", false)
@@ -25,7 +26,7 @@ export function registerN8nBackupCommands(n8nCmd: Command): void {
         .addHelpText(
             "after",
             `
-Examples:
+Examples (using [backup_n8n].container unless --container is supplied):
   # Backup running n8n container to S3 configured in [backup_n8n].s3 (gzipped .tar.gz):
   $ opsync n8n backup-s3
 
@@ -36,7 +37,7 @@ Examples:
   $ opsync n8n backup-s3 --no-gzip
 
   # Specific S3 profile and container:
-  $ opsync n8n backup-s3 --s3 prod --container n8n-local
+  $ opsync n8n backup-s3 --s3 prod --container 'n8n.*'
 
   # Export decrypted credentials for migration:
   $ opsync n8n backup-s3 --decrypted
@@ -91,7 +92,7 @@ Examples:
                     const res: N8nBackupResult = {
                         status: "error",
                         service: "n8n",
-                        container: targetContainer ?? "auto",
+                        container: targetContainer ?? "(unspecified)",
                         s3Label: effectiveS3Label,
                         rolling,
                         gzip,
@@ -194,7 +195,7 @@ Examples:
         .option("--dir <path>", "Destination directory [Required if not in TOML: [backup_n8n].dir]")
         .option("--file-prefix <prefix>", "Override the export filename prefix [Optional, default: 'n8n_']")
         .option("--user <uid-or-name>", "User inside the n8n container (defaults to its configured user)")
-        .option("-c, --container <name>", "Docker container running n8n [Optional, fallback: [backup_n8n].container or auto-detected]")
+        .option("-c, --container <selector>", N8N_CONTAINER_HELP)
         .option("--no-gzip", "Do not compress the backup archive with gzip (outputs .tar instead of .tar.gz)")
         .option("--rolling", "Enable daily/monthly rolling retention policy [Optional flag, default: false]", false)
         .option("--decrypted", "Export credentials in decrypted format [Optional flag, default: encrypted]", false)
@@ -202,7 +203,7 @@ Examples:
         .addHelpText(
             "after",
             `
-Examples:
+Examples (using [backup_n8n].container unless --container is supplied):
   # Backup running n8n container to [backup_n8n].dir or an explicit directory:
   $ opsync n8n backup-folder --dir ./backups/n8n
 
@@ -261,7 +262,7 @@ Examples:
                             {
                                 status: "error",
                                 service: "n8n",
-                                container: targetContainer ?? "auto",
+                                container: targetContainer ?? "(unspecified)",
                                 destFolder: destDir,
                                 rolling: false,
                                 gzip,
@@ -348,7 +349,7 @@ Examples:
                         {
                             status: "error",
                             service: "n8n",
-                            container: targetContainer ?? "auto",
+                            container: targetContainer ?? "(unspecified)",
                             destFolder: destDir,
                             rolling: true,
                             gzip,

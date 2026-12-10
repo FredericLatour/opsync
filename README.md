@@ -59,7 +59,7 @@ port = 5432
 database = "example"
 user = "backup_user"
 password = "replace-me"
-# container = "my-postgres-container"
+# container = "postgres.*"
 
 [backup_folder]
 dir = "./backups"
@@ -142,10 +142,20 @@ one snapshot per UTC month. Keep scheduled writers for one prefix serialized.
 
 ## Docker without changing your service definitions
 
-`--container <name-or-id>` executes the client inside an existing container.
-A profile's optional `container` is the default; the CLI option overrides it.
-Opsync does not require a fixed Compose `container_name`, a mounted Docker socket
-inside application containers, or an interactive TTY.
+Database and n8n commands accept an exact running container name, a full ID,
+an ID prefix of at least 12 characters, or a name pattern containing `*`.
+A pattern matches the whole name. Each `*` matches zero or more characters,
+and every other character is literal. For example, `n8n.*` matches
+`n8n.1.abc` and excludes `n8nx1.abc`. Quote patterns on the command line
+to prevent shell expansion.
+
+Database commands also accept shorter unique hexadecimal ID prefixes, as
+`docker exec` does. A short exact container name takes precedence over that fallback.
+
+Exactly one running container must match. If none match, check `docker ps`.
+If several match, Opsync lists their names so you can narrow the selector.
+Use `--container` to override the TOML setting. Database commands use the
+host's native client when both the CLI option and `[db.<label>].container` are omitted.
 
 Connection addresses are evaluated **inside the client container**. For a client
 in the database container, use `127.0.0.1` and the internal port (3306 or 5432).
@@ -154,12 +164,12 @@ Host-published ports apply to clients running on the host. `host.docker.internal
 is platform-dependent; Opsync does not add that hostname to Linux containers.
 
 ```sh
-opsync db backup-folder local --container project-postgres-1 --dir ./backups
+opsync db backup-folder local --container 'postgres.*' --dir ./backups
 
 # Source and destination can use different containers and internal networks
 opsync db dump-import source destination users \
-  --source-container source-postgres-1 \
-  --target-container destination-postgres-1 --yes
+  --source-container 'source-postgres.*' \
+  --target-container 'destination-postgres.*' --yes
 ```
 
 The shared `--container` option remains available when one client container can
@@ -167,6 +177,15 @@ reach both endpoints. MySQL connections use TCP so `localhost` does not silently
 select a Unix socket and ignore the configured port.
 
 ## n8n
+
+n8n backups and restores require an explicit container. If you previously relied
+on auto-detection, set `container` in `[backup_n8n]` or pass `--container` on
+each invocation. Listing backups with `--list` only accesses storage.
+
+```toml
+[backup_n8n]
+container = "n8n.*"
+```
 
 ```sh
 opsync n8n backup-s3 --container project-n8n-1 --s3 archive --rolling
@@ -178,9 +197,8 @@ opsync n8n backup-folder --dir ./backups/n8n --rolling
 opsync n8n restore-folder --dir ./backups/n8n --latest --yes
 ```
 
-Discovery recognizes a unique n8n container by image, Compose service label, or
-name. Multiple matches require `--container`. Execution uses the container's
-configured user; `--user 1000:1000` or `[backup_n8n].user` overrides it.
+Execution uses the container's configured user by default.
+Use `--user 1000:1000` or `[backup_n8n].user` to override it.
 No permission-check bypass or root user is imposed.
 
 The archive contains `workflows.json`, `credentials.json`, and `manifest.json`.

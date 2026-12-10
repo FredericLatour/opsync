@@ -1,4 +1,5 @@
 import type { DbConfig } from "../config";
+import { type ContainerInfo, resolveContainer } from "../docker";
 import { createDefinerStripTransform } from "./definer-filter";
 
 export type DatabaseDialect = "mysql" | "pg";
@@ -13,6 +14,10 @@ export interface DatabaseCommand {
 
 export function databaseDialect(db: Pick<DbConfig, "dialect">): DatabaseDialect {
     return db.dialect ?? "mysql";
+}
+
+export async function resolveDbContainer(db: DbConfig, selector: string | ContainerInfo | undefined = db.container) {
+    return selector === undefined ? undefined : await resolveContainer(selector, { allowShortIdPrefixes: true });
 }
 
 export function tableNames(values: string[] = []): string[] {
@@ -245,20 +250,43 @@ export async function streamDatabaseRestore(
     if (results[3]?.status === "rejected") throw results[3].reason;
 }
 
+type TransferContainers = string | {
+    sourceContainer?: string | ContainerInfo;
+    targetContainer?: string | ContainerInfo;
+};
+
+export async function resolveTransferContainers(
+    source: DbConfig,
+    target: DbConfig,
+    containers?: TransferContainers,
+) {
+    const sourceSelector = (typeof containers === "string" ? containers : containers?.sourceContainer) ?? source.container;
+    const targetSelector = (typeof containers === "string" ? containers : containers?.targetContainer) ?? target.container;
+    const sourceContainer = await resolveDbContainer(source, sourceSelector);
+    const targetContainer = sourceSelector === targetSelector
+        ? sourceContainer
+        : await resolveDbContainer(target, targetSelector);
+    return { sourceContainer, targetContainer };
+}
+
 /** Both endpoints must use the same native SQL format; this is not a migration converter. */
 export async function transferDatabase(
     source: DbConfig,
     target: DbConfig,
     tables: string[],
-    containers?: string | { sourceContainer?: string; targetContainer?: string },
+    containers?: TransferContainers,
 ): Promise<void> {
     if (databaseDialect(source) !== databaseDialect(target)) {
         throw new Error("dump-import requires source and target profiles with the same dialect.");
     }
-    const sourceContainer = typeof containers === "string" ? containers : containers?.sourceContainer;
-    const targetContainer = typeof containers === "string" ? containers : containers?.targetContainer;
-    const dump = buildDumpCommand(source, { mode: "full", tables, container: sourceContainer, includeRoutines: false });
-    const restore = buildRestoreCommand(target, targetContainer);
+    const { sourceContainer, targetContainer } = await resolveTransferContainers(source, target, containers);
+    const dump = buildDumpCommand(source, {
+        mode: "full",
+        tables,
+        container: sourceContainer?.id,
+        includeRoutines: false,
+    });
+    const restore = buildRestoreCommand(target, targetContainer?.id);
     let producer: Bun.Subprocess<"ignore", "pipe", "pipe">;
     let consumer: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
     try {
