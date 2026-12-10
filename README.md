@@ -1,13 +1,28 @@
 # Opsync
 
-Back up, restore, and transfer MySQL and PostgreSQL databases, and back up n8n
-workflows and credentials. Store backups locally or in S3-compatible storage,
-with optional daily/monthly retention. Built with Bun; released under MIT.
+Opsync is a command-line tool for backing up and restoring MySQL, PostgreSQL, and n8n.
+
+## Overview
+
+| Command group | What you can do |
+| --- | --- |
+| [`opsync db`](#database-commands) | Save a database as SQL, restore a dump, or copy selected tables directly between two databases of the same engine. |
+| [`opsync n8n`](#n8n) | Export workflows and credentials from a running n8n container into an archive, then import either or both into a running instance. |
+
+Both groups write timestamped backups to a local or mounted folder or to an
+S3-compatible bucket. Add `--rolling` to keep recent daily backup files and one
+snapshot per UTC month.
+
+Backup and restore commands accept `--format markdown` (the default),
+`--format text`, or `--format json`. For cron and CI, JSON results go to stdout,
+diagnostics go to stderr, and failures return a nonzero exit status. Use `--yes`
+to confirm unattended restores and direct table operations. Restoring data with
+`--format json` requires `--yes`.
 
 ## Install
 
-Download the archive for your OS and CPU from this repository's GitHub Releases,
-verify it against `SHA256SUMS`, and extract it. Each archive contains `opsync`,
+Download the archive for your OS and CPU and verify it against `SHA256SUMS` from
+[GitHub Releases](https://github.com/FredericLatour/opsync/releases). Each archive contains `opsync`,
 the license, dependency notices, this README, and an example configuration.
 
 ```sh
@@ -23,7 +38,7 @@ opsync --help
 Add `~/.local/bin` to `PATH` if needed. Binary releases target Linux (glibc) and
 macOS, on x64 and arm64. Windows is not currently tested or released.
 
-From source, install the Bun version in `.bun-version`:
+To build from source, install the Bun version in `.bun-version` and run the following commands.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
@@ -32,207 +47,288 @@ bun run build
 ./dist/opsync --help
 ```
 
-The binary includes Bun. Database tools remain external: `mysqldump` / `mysql`
-for MySQL, `pg_dump` / `psql` for PostgreSQL. Install them locally or use a running
-container containing the appropriate clients. n8n operations require Docker,
+The binary includes Bun. Database operations use `mysqldump` and `mysql` for MySQL,
+or `pg_dump` and `psql` for PostgreSQL. Install them locally or use a running
+container containing the appropriate clients. n8n exports and imports require Docker,
 `tar` on the host, and `sh`, `mktemp`, `grep`, and the n8n CLI inside the container.
 Use database clients compatible with the server version.
 
 ## Configure
+
+Opsync reads the first configuration file it finds in this order.
+
+1. `./.opsync.toml`
+2. `./opsync.toml`
+3. `~/.opsync.toml`
+4. `~/opsync.toml`
+
+Pass `--config /path/to/file.toml` to use only that file. `--version` and
+subcommand help, such as `opsync db backup-folder --help`, work before you
+configure a connection. Create a file with the tables you need, or copy the
+[example configuration](opsync-example.toml). Keep real credentials out of
+version control.
 
 ```sh
 cp opsync-example.toml opsync.toml
 chmod 600 opsync.toml
 ```
 
-Replace the example connection details. Opsync searches `.opsync.toml`, then
-`opsync.toml`, in the working directory and then your home directory. Use
-`--config /path/to/file.toml` to select one explicitly. Help and version work
-without configuration. Real configuration files, environment files, dumps,
-archives, and container overrides are ignored by Git.
+This configuration connects to a PostgreSQL database named `example`. Set
+`LOCAL_DB_PASSWORD` in the environment that runs Opsync and fill in your
+connection details.
 
 ```toml
 [db.local]
-dialect = "pg" # "mysql" is the default when omitted
+dialect = "pg"
 host = "127.0.0.1"
 port = 5432
 database = "example"
 user = "backup_user"
-password = "replace-me"
-# container = "postgres.*"
+password = "${LOCAL_DB_PASSWORD}"
 
 [backup_folder]
-dir = "./backups"
-
-[rolling]
-keep_last = 15
-keep_months = 12
+dir = "./backups/db"
 ```
 
-S3 profiles and n8n settings are documented in
-[`opsync-example.toml`](opsync-example.toml). An n8n-only configuration does
-not need a `[db]` table. Never commit a real configuration or decrypted
-credentials.
+Run `opsync db backup-folder local` to write your first SQL backup under
+`./backups/db` in the working directory. The argument `local` selects `[db.local]`.
 
 ### Environment variables
 
-Any string value in TOML supports `${ENV_VAR}` interpolation (escape a literal
-dollar-brace as `$${LITERAL}`). Unset variables fail fast during configuration
-loading without printing secret values.
+Use `${ENV_VAR}` inside any TOML string value. Write `$${LITERAL}` when you
+want the literal text `${LITERAL}`. An unset variable stops configuration
+loading and the error identifies the variable. S3 profiles also accept the
+environment fallbacks listed below.
+
+### Database connections (`[db.<label>]`)
+
+Define one profile for each database connection you use. An n8n-only
+configuration can omit the `db` table.
+
+| Key | Required? | Meaning and default |
+| --- | --- | --- |
+| `dialect` | No | Database engine. Defaults to `"mysql"`. Use `"pg"` for PostgreSQL. |
+| `host` | Yes | Hostname or IP address reachable from the database client. |
+| `port` | Yes | TCP port (1–65535). Usually `3306` for MySQL or `5432` for PostgreSQL. |
+| `database` | Yes | Name of the database on the server. |
+| `user` | Yes | Database login name. |
+| `password` | Yes | Database password. Use `""` for an empty password. |
+| `container` | No | Docker container in which to run the database client. Omit to run it on the host. `--container` overrides this setting. |
+
+### S3 connections (`[s3.<label>]`)
+
+Define one profile for each S3 destination. For example, with credentials in
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, these settings select the
+`archive` profile and store database backups under `databases/example/`.
 
 ```toml
-[db.prod]
-dialect = "pg"
-host = "${PROD_DB_HOST}"
-port = 5432
-database = "app"
-user = "backup_user"
-password = "${PROD_DB_PASSWORD}"
+[s3.archive]
+bucket = "example-backups"
+endpoint = "https://s3.example.com"
+region = "us-east-1"
 
-# Omitted S3 fields automatically fall back to standard AWS environment variables
-[s3.ci]
-bucket = "my-backups"
+[backup_s3]
+s3 = "archive"
+prefix = "databases/example"
 ```
 
-When omitted from an `[s3.<label>]` profile, Opsync checks these environment
-variables in order:
+An explicit TOML value takes precedence. For an omitted key, Opsync tries
+the environment variables in the order shown. Required values must resolve
+when the configuration loads.
 
-| `[s3.<label>]` field | Environment variable fallback |
-| --- | --- |
-| `accessKeyId` | `AWS_ACCESS_KEY_ID` |
-| `secretAccessKey` | `AWS_SECRET_ACCESS_KEY` |
-| `sessionToken` | `AWS_SESSION_TOKEN` (optional, e.g. STS / OIDC) |
-| `region` | `AWS_REGION`, then `AWS_DEFAULT_REGION` |
-| `endpoint` | `S3_ENDPOINT`, then `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL` |
+| Key | Required? | Purpose | Fallback when omitted |
+| --- | --- | --- | --- |
+| `bucket` | Yes | Bucket name | None. Set in TOML. |
+| `endpoint` | Yes | S3 service URL | `S3_ENDPOINT`, then `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL` |
+| `region` | Yes | Signing region | `AWS_REGION`, then `AWS_DEFAULT_REGION` |
+| `accessKeyId` | Yes | Access key ID | `AWS_ACCESS_KEY_ID` |
+| `secretAccessKey` | Yes | Secret access key | `AWS_SECRET_ACCESS_KEY` |
+| `sessionToken` | No | Session token for temporary credentials | `AWS_SESSION_TOKEN`, otherwise omitted |
 
-## Database commands
+### Database backup defaults (`[backup_folder]` and `[backup_s3]`)
 
-```sh
-# Full compressed backup; add --mode schema or --mode data as needed
-opsync db backup-folder local --dir ./backups
-opsync db backup-folder local --dir ./backups --rolling
-opsync db backup-s3 local --s3 archive --s3-prefix databases/example --rolling
+These tables supply defaults for the corresponding database backup and restore
+commands. All keys are optional in TOML. Command-line options override these
+defaults, except `--ignore-tables`, which extends the configured list.
 
-# Select or exclude tables (space or comma separated)
-opsync db backup-folder local --dir ./backups --tables users orders
-opsync db backup-folder local --dir ./backups --ignore-tables sessions logs
+| Table | Key | Purpose and default |
+| --- | --- | --- |
+| `[backup_folder]` | `dir` | Local or mounted directory. Supply `--dir` if unset. A restore from an existing `--file` path can omit the directory. |
+| `[backup_folder]` | `ignore_tables` | Array of table names to exclude from folder backups. Defaults to `[]`. |
+| `[backup_s3]` | `s3` | S3 profile label. Supply `--s3` if unset. |
+| `[backup_s3]` | `prefix` | Key prefix within the bucket. Defaults to the bucket root. Override with `--s3-prefix`. |
+| `[backup_s3]` | `tmp_dir` | Local directory for staging dumps before upload. Defaults to `opsync` under the system temporary directory. Override with `--tmp-dir` on `backup-s3`. |
+| `[backup_s3]` | `ignore_tables` | Array of table names to exclude from S3 backups. Defaults to `[]`. |
 
-# Inspect available backups before restoring
-opsync db restore-folder local --dir ./backups --list
-opsync db restore-folder local --file ./backups/example_timestamp.sql.gz --yes
-opsync db restore-s3 local --s3 archive --latest --yes --format json
+### n8n backup defaults (`[backup_n8n]`)
 
-# Direct table operations
-opsync db dump source users orders --output ./selected.sql --yes
-opsync db import destination ./selected.sql --yes
-opsync db dump-import source destination users orders --yes
-```
-
-Run any subcommand with `--help` for all options. Restore and transfer commands
-prompt unless `--yes` is provided. Automated restores with `--format json`
-require `--yes`. JSON results go to stdout; diagnostics go to stderr. Nonzero
-exit status means the operation failed.
-
-Backups default to gzip; use `--no-gzip` for plain SQL. `--database` overrides
-the profile database on backup/restore commands. `--file-prefix` gives a backup
-set its own name; specify the same prefix when locating it for restore.
-Keep different engines, modes, table selections, and environments in distinct
-prefixes/directories. Rolling retention keeps the last N daily **files**, plus
-one snapshot per UTC month. Keep scheduled writers for one prefix serialized.
-
-## Docker without changing your service definitions
-
-Database and n8n commands accept an exact running container name, a full ID,
-an ID prefix of at least 12 characters, or a name pattern containing `*`.
-A pattern matches the whole name. Each `*` matches zero or more characters,
-and every other character is literal. For example, `n8n.*` matches
-`n8n.1.abc` and excludes `n8nx1.abc`. Quote patterns on the command line
-to prevent shell expansion.
-
-Database commands also accept shorter unique hexadecimal ID prefixes, as
-`docker exec` does. A short exact container name takes precedence over that fallback.
-
-Exactly one running container must match. If none match, check `docker ps`.
-If several match, Opsync lists their names so you can narrow the selector.
-Use `--container` to override the TOML setting. Database commands use the
-host's native client when both the CLI option and `[db.<label>].container` are omitted.
-
-Connection addresses are evaluated **inside the client container**. For a client
-in the database container, use `127.0.0.1` and the internal port (3306 or 5432).
-For another service on the same Docker network, use its service DNS name.
-Host-published ports apply to clients running on the host. `host.docker.internal`
-is platform-dependent; Opsync does not add that hostname to Linux containers.
-
-```sh
-opsync db backup-folder local --container 'postgres.*' --dir ./backups
-
-# Source and destination can use different containers and internal networks
-opsync db dump-import source destination users \
-  --source-container 'source-postgres.*' \
-  --target-container 'destination-postgres.*' --yes
-```
-
-The shared `--container` option remains available when one client container can
-reach both endpoints. MySQL connections use TCP so `localhost` does not silently
-select a Unix socket and ignore the configured port.
-
-## n8n
-
-n8n backups and restores require an explicit container. If you previously relied
-on auto-detection, set `container` in `[backup_n8n]` or pass `--container` on
-each invocation. Listing backups with `--list` only accesses storage.
+The n8n commands use their own defaults for both backup and restore. For
+example, these settings select a running container and a local archive folder.
 
 ```toml
 [backup_n8n]
-container = "n8n.*"
+container = "project-n8n-1"
+dir = "./backups/n8n"
 ```
 
-```sh
-opsync n8n backup-s3 --container project-n8n-1 --s3 archive --rolling
-opsync n8n restore-s3 --s3 archive --list
-opsync n8n restore-s3 --container project-n8n-1 --s3 archive --latest --yes
+| Key | Purpose and default |
+| --- | --- |
+| `container` | Required for export or import unless you pass `--container`. Listing archives only needs storage. |
+| `dir` | Local or mounted archive directory. Supply `--dir` for folder commands if unset, except when restoring an existing `--file` path. |
+| `s3` | S3 profile label. Opsync checks `--s3`, then this key, then `[backup_s3].s3`. One is required for S3 commands. |
+| `prefix` | Optional S3 key prefix. Defaults to `"n8n"`. Override with `--s3-prefix`. |
+| `tmp_dir` | Optional local staging directory for S3 backups and all restores. Defaults to `opsync` under the system temporary directory. Override with `--tmp-dir`. |
+| `user` | Optional user for the n8n CLI inside the container. Defaults to the container’s configured user. Override with `--user`, for example `--user 1000:1000`. |
 
-# Local or mounted folder backups (supports --rolling, --list, --latest, --file)
-opsync n8n backup-folder --dir ./backups/n8n --rolling
-opsync n8n restore-folder --dir ./backups/n8n --latest --yes
-```
+### Rolling retention (`[rolling]`)
 
-Execution uses the container's configured user by default.
-Use `--user 1000:1000` or `[backup_n8n].user` to override it.
-No permission-check bypass or root user is imposed.
+Add `--rolling` to a database or n8n backup command to enable retention. Each
+run saves a daily file. The first backup for a filename prefix in a UTC month
+also supplies that month’s snapshot. All four settings are optional.
 
-The archive contains `workflows.json`, `credentials.json`, and `manifest.json`.
-Encrypted credentials require the original n8n encryption key on the destination.
-Use `--decrypted` only for a deliberate migration and protect the resulting
-archive as a secret. `--only workflows` or `--only credentials` limits a restore.
-Empty instances produce valid empty backups; credentials are imported before
-workflows, and temporary container files are removed on failure.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_last` | `15` | Number of recent daily **files** to keep per prefix. Must be at least 1. |
+| `keep_months` | `12` | Number of monthly snapshots to keep per prefix. Set to 0 to skip the monthly step. |
+| `daily` | `"daily"` | Subfolder or S3 key segment for daily files. |
+| `monthly` | `"monthly"` | Subfolder or S3 key segment for monthly snapshots. |
 
-This is an export of workflows and credentials, **not a complete n8n instance
-snapshot**: users, projects/sharing, execution history, binary data, and the
-instance encryption key need their own backup plan. Imported items retain their
-IDs; collisions can overwrite existing items. Refer to the
-[n8n server CLI documentation](https://docs.n8n.io/hosting/cli-commands/).
+Choose distinct, single folder names for `daily` and `monthly`. Use a separate
+filename prefix or storage location for each environment, engine, dump mode,
+and table selection you want to retain independently. Schedule only one writer
+at a time for each backup set.
 
-The optional `docker-compose.n8n.yml` is a local example with a loopback-only
-port and a persistent volume. n8n generates its encryption key in that volume.
-Keep the volume/key if you need to restore encrypted exports.
+## Database commands
 
-## Restore and size limitations
+### Back up and restore
 
-Restores are destructive. Test in an isolated destination first. PostgreSQL
-uses native plain SQL and preserves COPY data, functions, and psql markers;
-exports omit source ownership, grants, and tablespaces. Schema/full dumps replace
-objects included in the dump. Data-only imports require an existing schema and
-do not truncate it. Partial table exports may depend on other existing objects.
+Use the database profile label after the command. The examples below use
+`local` and the folder and S3 settings from the configuration examples.
 
-Commands stop on SQL errors, but previous statements may already have committed.
-Transfers require matching dialects and do not convert between database engines.
-Database backups, S3 multipart uploads, folder rolling copies, restores, and
-direct transfers stream end-to-end so large databases do not buffer full SQL
-payloads in RAM. MySQL DEFINER cleanup operates on raw bytes and preserves
-non-UTF-8 binary literals. MariaDB-specific clients and flags are not currently
-supported/tested.
+| Example | What it does |
+| --- | --- |
+| `opsync db backup-folder local` | Writes a timestamped SQL dump to `./backups/db`. |
+| `opsync db restore-folder local --list` | Lists matching local dumps. Use `--latest` or `--file` to restore one into `local`. |
+| `opsync db backup-s3 local --rolling` | Uploads a dump to the `example-backups` bucket and applies retention under `databases/example/`. |
+| `opsync db restore-s3 local --latest` | Retrieves the newest matching dump from S3 and prompts before restoring it into `local`. |
+
+Backups default to `--mode full` (schema and rows) with gzip compression. Use
+`--mode schema` for definitions, `--mode data` for rows, or `--no-gzip` to
+write plain `.sql`. `--tables users orders` includes only those tables.
+`--ignore-tables logs,sessions` adds exclusions to the configured list. Both
+flags accept space- or comma-separated names.
+
+`--database <name>` overrides the profile’s database for a backup or restore.
+Backup filenames start with the database name or, for `--tables`, the selected
+names joined by underscores. Use `--file-prefix <name>` to choose your own.
+Restores look for the target database name by default. Pass the source filename
+prefix when listing or selecting a differently named backup set.
+
+Use `--list` to see matching files in the storage root and both rolling
+folders. `--latest` picks the newest match across the root and daily folder.
+Add `--folder monthly` to search only the monthly folder (use its configured
+name). To choose an exact backup, pass `--file` with a local path, a filename
+relative to the backup directory, or an S3 key relative to the selected S3
+prefix.
+
+### Direct table transfers
+
+To move selected tables, name the source and destination profiles explicitly.
+Here `staging` is a second database profile using the same engine as `local`.
+Each command prompts for confirmation.
+
+| Example | What it does |
+| --- | --- |
+| `opsync db dump local users --output users.sql` | Writes the selected table’s schema and rows to a plain SQL file. The default output is `./dump.sql`. |
+| `opsync db import staging users.sql` | Executes the local SQL file against `staging`. |
+| `opsync db dump-import local staging users` | Streams the selected table directly from `local` into `staging` without an intermediate file. |
+
+### Running database clients in Docker
+
+By default Opsync runs the database client on the host. If the host lacks the
+client or the database has no published host port, choose a running container
+that has the client and can reach the database. For example, set
+`container = "postgres.*"` in `[db.local]` or pass `--container 'postgres.*'`
+for one command. The container needs `pg_dump` or `mysqldump` for export and
+`psql` or `mysql` for import. Backup paths refer to the host running Opsync.
+
+Set `host` and `port` as seen from the client. For example, if PostgreSQL
+publishes container port 5432 on host port 15432, the connection changes as follows.
+
+| Where the client runs | `host` | `port` |
+| --- | --- | --- |
+| On the Docker host | `127.0.0.1` for the locally published database | `15432` (published port) |
+| Inside the database container | `127.0.0.1` | `5432` (internal port) |
+| In another container on the same Docker network | Database service name, such as `postgres` | `5432` (internal port) |
+
+MySQL uses TCP even for `localhost`. For a connection from a container back to
+a host service, availability of `host.docker.internal` depends on the platform.
+
+Select a container by its exact name, full ID, an ID prefix of at least 12
+characters, or a name pattern. A pattern matches the whole name. In `'postgres.*'`,
+the dot is literal and `*` matches zero or more characters. Quote patterns in the
+shell. Exactly one running container must match. Check `docker ps` if none match.
+If several match, Opsync lists their names. Database commands also accept shorter
+unique hexadecimal ID prefixes, giving an exact short name priority.
+
+For `dump-import`, `--container` selects a client container for both ends.
+Use `--source-container` or `--target-container` to override it for one end.
+With no CLI override, each end uses its own profile’s `container` setting.
+
+### What a database restore changes
+
+Restores can overwrite existing objects. Test in an isolated destination first.
+PostgreSQL dumps preserve COPY data, functions, and psql markers and omit
+source ownership, grants, and tablespaces. Schema and full dumps can replace
+objects included in the dump. Data-only imports add rows to an existing
+schema. Partial table dumps may depend on other objects in the destination.
+
+SQL errors stop the command, though earlier statements may already have
+committed. Database backups, S3 uploads, rolling copies, restores, and direct
+transfers stream SQL in chunks. MySQL DEFINER cleanup preserves non-UTF-8
+binary literals. MariaDB-specific clients and flags are unsupported.
+
+## n8n
+
+Set `[backup_n8n].container` or pass `--container` to select the running n8n
+instance for each export or import. Use an exact name or ID, an ID prefix of at
+least 12 characters, or a quoted name pattern such as `--container 'n8n.*'`
+that matches a single running container. `--list` only reads storage and can
+run while the instance is offline. The examples use the `project-n8n-1`
+container and archive locations configured above.
+
+| Example | What it does |
+| --- | --- |
+| `opsync n8n backup-folder --rolling` | Saves workflows and credentials to `./backups/n8n` and applies rolling retention. |
+| `opsync n8n restore-folder --latest --only workflows` | Imports just the workflows from the newest matching local archive. |
+| `opsync n8n backup-s3 --s3 archive` | Uploads the archive to the `archive` profile under the `n8n/` key prefix. |
+| `opsync n8n restore-s3 --s3 archive --list` | Lists archives in S3. Use `--latest` or `--file <key>` to import one into the selected container. |
+
+Both restore commands accept `--list`, `--latest`, and `--file` with the same
+selection rules as database restores. Archive filenames start with `n8n_` by
+default. If you set `--file-prefix` on backup, use the same prefix for discovery.
+
+### Archive contents and credentials
+
+An n8n backup is a `.tar.gz` archive (`.tar` with `--no-gzip`) containing
+`workflows.json`, `credentials.json`, and `manifest.json`. Empty instances
+produce valid empty exports. For full-instance recovery, back up users,
+projects and sharing, execution history, binary data, and the instance
+encryption key separately.
+
+Credentials are encrypted by default. To use them after restore, the
+destination needs the original n8n encryption key. For a migration to an
+instance with a different key, `--decrypted` exports credentials in plaintext.
+Protect that archive as a secret.
+
+By default, restores import credentials before workflows. Use `--only workflows`
+or `--only credentials` to import just one. Imported items retain their IDs, so
+a matching ID can overwrite an existing item. Temporary container files are
+cleaned up on failure. See the [n8n server CLI documentation](https://docs.n8n.io/hosting/cli-commands/).
+
+The optional `docker-compose.n8n.yml` example publishes a loopback-only port
+and keeps n8n’s generated encryption key in a persistent volume. Preserve the
+volume or its key to recover encrypted credentials.
 
 ## Project layout
 
@@ -249,7 +345,7 @@ Run commands from the project root after installing dependencies with
 ```sh
 bun run test                 # self-contained tests; Docker suites normally skip
 bun run typecheck            # TypeScript checks only
-bun run check                # typecheck + self-contained tests
+bun run check                # typecheck, lint, and self-contained tests
 bun run test:integration     # real PostgreSQL, MySQL, n8n, and Garage S3 containers
 ```
 
