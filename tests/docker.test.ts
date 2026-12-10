@@ -2,21 +2,49 @@ import { describe, expect, it } from "bun:test";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { dockerExecArgs, n8nExportScript, n8nImportScript, selectN8nContainer } from "../src/docker";
+import { dockerExecArgs, n8nExportScript, n8nImportScript, selectContainer } from "../src/docker";
 
-const a = { id: "a".repeat(64), name: "project-automation-1", image: "docker.n8n.io/n8nio/n8n:2", service: "automation" };
-const b = { id: "b".repeat(64), name: "other-n8n-1", image: "custom:latest", service: "n8n" };
+const swarm = { id: "a".repeat(64), name: "n8n.1.abc" };
+const compose = { id: "b".repeat(64), name: "other-n8n-1" };
+const containers = [swarm, compose];
 
 describe("Docker compatibility", () => {
-    it("discovers Compose containers by image or label without a fixed container_name", () => {
-        expect(selectN8nContainer([a])).toBe(a.name);
-        expect(selectN8nContainer([b])).toBe(b.name);
-        expect(selectN8nContainer([a, b], a.id.slice(0, 12))).toBe(a.name);
-        expect(selectN8nContainer([a, b], b.name)).toBe(b.name);
+    it("selects exact names, full IDs and ID prefixes of at least 12 characters", () => {
+        expect(selectContainer(containers, compose.name)).toEqual(compose);
+        expect(selectContainer(containers, swarm.id)).toEqual(swarm);
+        expect(selectContainer(containers, swarm.id.slice(0, 12))).toEqual(swarm);
+        for (const selector of ["n8n", swarm.id.slice(0, 11)]) {
+            expect(() => selectContainer(containers, selector)).toThrow(`No running container matches '${selector}'`);
+        }
     });
-    it("refuses ambiguous containers and substring name matches", () => {
-        expect(() => selectN8nContainer([a, b])).toThrow("Multiple");
-        expect(() => selectN8nContainer([a], "automation")).toThrow("not running");
+    it("preserves Docker's shorter DB ID prefixes and exact short names", () => {
+        const options = { allowShortIdPrefixes: true };
+        expect(selectContainer(containers, "aaaa", options)).toEqual(swarm);
+        const named = { ...compose, name: "aaaa" };
+        expect(selectContainer([swarm, named], "aaaa", options)).toEqual(named);
+        const replica = { id: `aaaa${compose.id.slice(4)}`, name: "replica" };
+        expect(() => selectContainer([swarm, replica], "aaaa", options)).toThrow("n8n.1.abc, replica");
+    });
+    it("matches * only against whole container names, treating the other characters literally", () => {
+        expect(selectContainer(containers, "n8n.*")).toEqual(swarm);
+        expect(selectContainer(containers, "*-n8n-*")).toEqual(compose);
+        expect(selectContainer(containers, "n8n*.1.abc")).toEqual(swarm);
+        for (const [selector, name] of [
+            ["n8n.*", "n8nx1.abc"],
+            ["n8n.*", "prefix-n8n.1.abc"],
+            ["n8n*abc", "n8n.1.abc-extra"],
+            ["n8n[.]1*", swarm.name],
+            ["n8n.?*", "n8n.1"],
+            ["a*", swarm.name], // Only the ID begins with "a".
+        ] as const) {
+            expect(() => selectContainer([{ id: swarm.id, name }], selector)).toThrow("No running container");
+        }
+        expect(() => selectContainer([], "*")).toThrow("No running container");
+    });
+    it("lists every matching name for ambiguous globs and ID prefixes", () => {
+        expect(() => selectContainer(containers, "*n8n*")).toThrow("n8n.1.abc, other-n8n-1");
+        const samePrefix = { id: `${swarm.id.slice(0, 12)}${compose.id.slice(12)}`, name: "replica" };
+        expect(() => selectContainer([swarm, samePrefix], swarm.id.slice(0, 12))).toThrow("n8n.1.abc, replica");
     });
     it("uses the configured container user by default and accepts numeric user/group overrides", () => {
         expect(dockerExecArgs({ container: "test" }, ["n8n"])).toEqual(["docker", "exec", "-i", "test", "n8n"]);

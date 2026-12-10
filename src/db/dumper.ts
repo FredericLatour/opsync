@@ -6,7 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import type { DbConfig } from "../config";
 import { assertSafePathSegment, createPrivateFile } from "../files";
-import { buildDumpCommand, databaseDialect, streamDatabaseCommand, tableNames } from "./client";
+import { buildDumpCommand, databaseDialect, resolveDbContainer, streamDatabaseCommand, tableNames } from "./client";
 import { createDefinerStripTransform } from "./definer-filter";
 
 export { stripDefiners } from "./definer-filter";
@@ -56,13 +56,14 @@ export function buildPrefix(opts: { filePrefix?: string; name?: string; tables?:
 
 export async function dumpDatabase(opts: DumpOptions): Promise<DumpResult> {
     const { db, mode, tables = [], ignoreTables = [], localDir, prefix, container, gzip = false } = opts;
-    await mkdir(localDir, { recursive: true, mode: 0o700 });
     const safePrefix = buildPrefix({ filePrefix: prefix, database: db.database });
     const filename = `${safePrefix}${timestamp()}_${crypto.randomUUID().slice(0, 8)}${gzip ? ".sql.gz" : ".sql"}`;
     const finalPath = join(localDir, filename);
-    const plan = buildDumpCommand(db, { mode, tables, ignoreTables, container });
+    const clientContainer = await resolveDbContainer(db, container);
+    const plan = buildDumpCommand(db, { mode, tables, ignoreTables, container: clientContainer?.id });
     const isMysql = databaseDialect(db) === "mysql";
 
+    await mkdir(localDir, { recursive: true, mode: 0o700 });
     await createPrivateFile(finalPath, async (temporary) => {
         await streamDatabaseCommand(plan, async (stdout) => {
             // DEFINER is a MySQL construct. PostgreSQL's native script must stay intact.

@@ -6,6 +6,7 @@ import { type BackupResult, type OutputFormat, report } from "../../reporter";
 import { applyRolling } from "../../rolling";
 import { LocalStorage, putFileToStorage, S3Storage } from "../../storage";
 import { ensureDbConfig, getCliContext, requireS3Profile } from "../context";
+import { DB_CONTAINER_HELP } from "../shared";
 
 export function registerDbBackupCommands(dbCmd: Command): void {
     dbCmd
@@ -26,7 +27,7 @@ export function registerDbBackupCommands(dbCmd: Command): void {
         .option("--s3 <label>", "S3 config profile label [Required if not in TOML: [backup_s3].s3]")
         .option("--s3-prefix <path>", "Key prefix within the S3 bucket (e.g. 'mysql/prod/') [Optional, fallback: [backup_s3].prefix]")
         .option("--tmp-dir <path>", "Local temporary staging directory [Optional, fallback: [backup_s3].tmp_dir]")
-        .option("-c, --container <name>", "Run the native dump client via docker exec in this container [Optional]")
+        .option("-c, --container <selector>", DB_CONTAINER_HELP)
         .option("--no-gzip", "Do not compress the backup with gzip (uncompressed .sql)")
         .option("--rolling", "Enable daily/monthly rolling retention policy [Optional flag, default: false]", false)
         .addOption(new Option("--format <format>", "Output reporting format").choices(["markdown", "json", "text"]).default("markdown"))
@@ -227,7 +228,7 @@ Examples:
             "Exclude tables — accepts space- or comma-separated list, or repeatable --ignore-table flag [Optional, additive with [backup_folder].ignore_tables]",
         )
         .option("--dir <path>", "Destination directory [Required if not in TOML: [backup_folder].dir]")
-        .option("-c, --container <name>", "Run the native dump client via docker exec in this container [Optional]")
+        .option("-c, --container <selector>", DB_CONTAINER_HELP)
         .option("--no-gzip", "Do not compress the backup with gzip (uncompressed .sql)")
         .option("--rolling", "Enable daily/monthly rolling retention policy [Optional flag, default: false]", false)
         .addOption(new Option("--format <format>", "Output reporting format").choices(["markdown", "json", "text"]).default("markdown"))

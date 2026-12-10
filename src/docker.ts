@@ -31,54 +31,55 @@ export async function runDocker(args: string[], input?: string): Promise<string>
 export interface ContainerInfo {
     id: string;
     name: string;
-    image: string;
-    service: string;
 }
 
-export function selectN8nContainer(containers: ContainerInfo[], explicit?: string): string {
-    const matches = explicit
-        ? containers.filter(
-              (c) => c.name === explicit || c.id === explicit || (explicit.length >= 12 && c.id.startsWith(explicit)),
-          )
-        : containers.filter(
-              (c) =>
-                  c.service === "n8n" ||
-                  /(^|[/_-])n8n([:_-]|$)/i.test(c.image) ||
-                  /(^|[_-])n8n([_-]|$)/i.test(c.name),
-          );
+interface ContainerMatchOptions {
+    allowShortIdPrefixes?: boolean;
+}
+
+export function selectContainer(
+    containers: ContainerInfo[],
+    selector: string,
+    options: ContainerMatchOptions = {},
+): ContainerInfo {
+    const pattern = selector.includes("*")
+        ? new RegExp(`^${selector.split(/\*+/).map(RegExp.escape).join(".*")}$`)
+        : undefined;
+    let matches = containers.filter(({ id, name }) => {
+        if (pattern) return pattern.test(name);
+        return name === selector || id === selector || (selector.length >= 12 && id.startsWith(selector));
+    });
+    // DB clients previously used docker exec directly, which checks names before short ID prefixes.
+    if (!matches.length && options.allowShortIdPrefixes && /^[a-f0-9]{1,11}$/.test(selector)) {
+        matches = containers.filter(({ id }) => id.startsWith(selector));
+    }
     const first = matches[0];
     if (!first) {
-        throw new Error(
-            explicit
-                ? `Specified n8n container '${explicit}' is not running or does not exist.`
-                : "No running n8n container found. Use --container <name-or-id>.",
-        );
+        throw new Error(`No running container matches '${selector}'. Check the name or ID with docker ps.`);
     }
     if (matches.length > 1) {
-        throw new Error(
-            `Multiple n8n containers match: ${matches.map((c) => c.name).join(", ")}. Use --container <name-or-id>.`,
-        );
+        const names = matches.map((c) => c.name).sort().join(", ");
+        throw new Error(`Multiple running containers match '${selector}': ${names}. Use a more specific selector.`);
     }
-    return first.name;
+    return first;
 }
 
-export async function resolveN8nContainer(explicit?: string): Promise<string> {
-    const output = await runDocker([
-        "docker",
-        "ps",
-        "--no-trunc",
-        "--format",
-        '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Label "com.docker.compose.service"}}',
-    ]);
+/** Reuse a confirmed selection so later execs address the same container ID. */
+export async function resolveContainer(
+    selector: string | ContainerInfo,
+    options?: ContainerMatchOptions,
+): Promise<ContainerInfo> {
+    if (typeof selector !== "string") return selector;
+    const output = await runDocker(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}"]);
     const containers = output
-        .trim()
+        .trimEnd()
         .split("\n")
         .filter(Boolean)
         .map((line) => {
-            const [id = "", name = "", image = "", service = ""] = line.split("\t");
-            return { id, name, image, service };
+            const [id = "", name = ""] = line.split("\t");
+            return { id, name };
         });
-    return selectN8nContainer(containers, explicit);
+    return selectContainer(containers, selector, options);
 }
 
 /** Isolated files avoid interleaving simultaneous exports/imports and are removed on failure. */

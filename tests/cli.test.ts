@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { version } from "../package.json";
 
 const entry = join(import.meta.dir, "../src/cli.ts");
 
-async function cli(args: string[], files: Record<string, string> = {}) {
+async function cli(args: string[], files: Record<string, string> = {}, docker?: string) {
     const dir = await mkdtemp(join(tmpdir(), "opsync-cli-"));
     try {
         for (const [name, data] of Object.entries(files)) {
@@ -14,9 +14,14 @@ async function cli(args: string[], files: Record<string, string> = {}) {
             await mkdir(join(fullPath, ".."), { recursive: true });
             await Bun.write(fullPath, data);
         }
+        const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir };
+        if (docker) {
+            await writeFile(join(dir, "docker"), `#!/bin/sh\nset -eu\n${docker}`, { mode: 0o755 });
+            env.PATH = `${dir}:${env.PATH}`;
+        }
         const p = Bun.spawn([process.execPath, entry, ...args], {
             cwd: dir,
-            env: { ...process.env, HOME: dir },
+            env,
             stdout: "pipe",
             stderr: "pipe",
             stdin: "ignore",
@@ -31,6 +36,61 @@ async function cli(args: string[], files: Record<string, string> = {}) {
         await rm(dir, { recursive: true, force: true });
     }
 }
+
+describe("CLI container targeting", () => {
+    const source = "1".repeat(64);
+    const target = "2".repeat(64);
+    const n8n = "3".repeat(64);
+    const docker = `
+case "$1" in
+    ps) printf '%s\\t%s\\n' ${source} db-src.1.abc ${target} db-dst.1.def ${n8n} n8n.1.xyz ;;
+    exec)
+        if [ "$3" = "${n8n}" ]; then echo '[]'
+        elif [ "$5" = "${source}" ] && [ "$6" = mysqldump ]; then echo 'SELECT 1;'
+        elif [ "$5" = "${target}" ] && [ "$6" = mysql ]; then grep -Fq 'SELECT 1;'
+        else echo "unexpected docker exec arguments" >&2; exit 1; fi ;;
+    *) exit 1 ;;
+esac`;
+
+    it("resolves both DB profiles and applies endpoint, shared, and profile selectors in order", async () => {
+        const profile = 'host="localhost"\nport=3306\nuser="test"\npassword=""\ndatabase="app"';
+        const files = { ".opsync.toml": `[db.src]\n${profile}\ncontainer="db-src.*"\n[db.dst]\n${profile}\ncontainer="db-dst.*"\n` };
+        const args = ["db", "dump-import", "src", "dst", "table1", "--yes"];
+        for (const flags of [
+            [],
+            ["--container", "*-src.*", "--target-container", "*-dst.*"],
+            ["--container", "*-dst.*", "--source-container", "*-src.*"],
+            ["--source-container", source.slice(0, 8)],
+        ]) {
+            const result = await cli([...args, ...flags], files, docker);
+            expect(result.code, result.err).toBe(0);
+            expect(result.out).toContain("Source client: db-src.1.abc");
+            expect(result.out).toContain("Target client: db-dst.1.def");
+        }
+        const ambiguous = await cli([...args, "--target-container", "db-*"], files, docker);
+        expect(ambiguous.code).toBe(1);
+        expect(ambiguous.err).toContain("db-dst.1.def, db-src.1.abc");
+    });
+
+    it("backs up the selected n8n container from TOML or an overriding CLI pattern", async () => {
+        const args = ["n8n", "backup-folder", "--dir", "./out", "--format", "json"];
+        for (const [configured, flags] of [["n8n.*", []], ["missing", ["--container", "n8n.*"]]] as const) {
+            const result = await cli([...args, ...flags], { ".opsync.toml": `[backup_n8n]\ncontainer="${configured}"` }, docker);
+            expect(result.code, result.out + result.err).toBe(0);
+            expect(JSON.parse(result.out).container).toBe("n8n.1.xyz");
+        }
+    });
+
+    it("requires an explicit n8n target even when a single n8n container is running", async () => {
+        const files = { ".opsync.toml": "[backup_n8n]\n" };
+        const backup = await cli(["n8n", "backup-folder", "--dir", "./out", "--format", "json"], files, docker);
+        expect(backup.code).toBe(1);
+        expect(JSON.parse(backup.out).error).toContain("--container or [backup_n8n].container");
+        const restore = await cli(["n8n", "restore-folder", "--dir", "./out", "--latest", "--yes"], files, docker);
+        expect(restore.code).toBe(1);
+        expect(restore.err).toContain("--container or [backup_n8n].container");
+    });
+});
 
 describe("CLI startup", () => {
     it("shows version and nested help without reading a configuration", async () => {

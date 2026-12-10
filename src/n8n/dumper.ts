@@ -2,10 +2,13 @@ import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { $ } from "bun";
 import { buildPrefix } from "../db/dumper";
-import { dockerExecArgs, n8nExportScript, resolveN8nContainer, runDocker } from "../docker";
+import { type ContainerInfo, dockerExecArgs, n8nExportScript, resolveContainer, runDocker } from "../docker";
 import { createPrivateFile } from "../files";
 
-export { resolveN8nContainer } from "../docker";
+export async function resolveN8nContainer(selector?: string | ContainerInfo): Promise<ContainerInfo> {
+    if (!selector) throw new Error("Set --container or [backup_n8n].container to select the running n8n container.");
+    return resolveContainer(selector);
+}
 
 export interface N8nManifest {
     version: string;
@@ -69,13 +72,13 @@ export async function packN8nArchive(opts: {
  * generates a manifest, and packages them into an atomic .tar.gz (or .tar) archive.
  */
 export async function dumpN8n(opts: N8nDumpOptions): Promise<N8nDumpResult> {
-    const container = await resolveN8nContainer(opts.container);
+    const { id, name: container } = await resolveN8nContainer(opts.container);
     const decrypted = opts.decrypted ?? false;
     const gzip = opts.gzip !== false;
 
     async function exportItems(kind: "workflow" | "credentials"): Promise<unknown[]> {
         const raw = await runDocker(
-            dockerExecArgs({ container, user: opts.user }, [
+            dockerExecArgs({ container: id, user: opts.user }, [
                 "sh",
                 "-c",
                 n8nExportScript(kind, kind === "credentials" && decrypted),
