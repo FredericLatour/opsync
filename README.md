@@ -198,6 +198,17 @@ filename prefix or storage location for each environment, engine, dump mode,
 and table selection you want to retain independently. Schedule only one writer
 at a time for each backup set.
 
+SQL dumps and n8n archives have independent retention counts, even when
+their prefixes match. Compressed and uncompressed backups of the same kind
+share a count. Each run protects its newly published daily file from pruning.
+If a later retention step fails, the error report includes the published
+file and any completed deletions.
+
+New daily and one-shot filenames end in a 32-character, time-ordered UUIDv7 before the extension.
+Older filenames remain discoverable. Within the same UTC second, new filenames
+sort ahead of legacy ones. For a tie between legacy files, the filename
+determines the order because the original creation order is unavailable.
+
 ## Database commands
 
 ### Back up and restore
@@ -212,30 +223,54 @@ Use the database profile label after the command. The examples below use
 | `opsync db backup-s3 local --rolling` | Uploads a dump to the `example-backups` bucket and applies retention under `databases/example/`. |
 | `opsync db restore-s3 local --latest` | Retrieves the newest matching dump from S3 and prompts before restoring it into `local`. |
 
-Backups default to `--mode full` (schema and rows) with gzip compression. Use
-`--mode schema` for definitions, `--mode data` for rows, or `--no-gzip` to
-write plain `.sql`. `--tables users orders` includes only those tables.
-`--ignore-tables logs,sessions` adds exclusions to the configured list. Both
-flags accept space- or comma-separated names.
+Backups use gzip compression by default. Use `--no-gzip` to write plain `.sql`.
+
+| Mode | Contents and restore requirements |
+|---|---|
+| `--mode full` (default) | Schema and rows. Restoring can replace the selected tables. |
+| `--mode schema` | Definitions without rows. Restoring can replace existing objects. |
+| `--mode data` | Rows for an existing, compatible schema. Existing destination triggers may run as rows are inserted. |
+
+Whole-database MySQL `full` and `schema` backups include routines and table
+triggers. Explicit table selections include the selected tables’ triggers
+and omit database-wide routines. MySQL `data` backups omit trigger and routine
+definitions. Opsync does not check for schema compatibility or migrate rows
+between different schemas.
+
+`--tables users orders` selects specific tables. `--ignore-tables logs,sessions`
+extends the configured exclusions. Both flags accept space- or comma-separated
+names. Exclusions take precedence. An explicitly empty selection or one
+entirely removed by exclusions fails before export. Omit `--tables` to back
+up the whole database subject to the configured exclusions.
 
 `--database <name>` overrides the profile’s database for a backup or restore.
-Backup filenames start with the database name or, for `--tables`, the selected
-names joined by underscores. Use `--file-prefix <name>` to choose your own.
+Backup filenames start with the database name. For `--tables`, Opsync joins
+the remaining table names with underscores after applying exclusions.
+Use `--file-prefix <name>` to choose your own prefix.
 Restores look for the target database name by default. Pass the source filename
 prefix when listing or selecting a differently named backup set.
 
 Use `--list` to see matching files in the storage root and both rolling
 folders. `--latest` picks the newest match across the root and daily folder.
 Add `--folder monthly` to search only the monthly folder (use its configured
-name). To choose an exact backup, pass `--file` with a local path, a filename
-relative to the backup directory, or an S3 key relative to the selected S3
-prefix.
+name). `--file-prefix ""` lists all matching file types with `--list`.
+`--latest` requires a nonempty prefix to keep backup sets separate.
+
+For an exact backup, use `--file`. S3 keys are relative to the selected S3
+prefix. Local filenames and relative keys such as `daily/snapshot.sql`
+resolve inside `--dir` or the configured backup directory. Use an absolute
+path or start the path with `./` or `../` to read a direct local file.
+With no backup directory configured, relative paths use the working directory.
+These rules also apply to n8n archives.
 
 ### Direct table transfers
 
 To move selected tables, name the source and destination profiles explicitly.
 Here `staging` is a second database profile using the same engine as `local`.
-Each command prompts for confirmation.
+Each command prompts for confirmation. `dump-import` always transfers the
+selected tables’ definitions and rows, including their triggers. It can replace
+a destination table even if its schema differs. Database-wide routines stay
+untouched. Dependencies outside the selection must exist on the destination.
 
 | Example | What it does |
 | --- | --- |
@@ -283,10 +318,12 @@ source ownership, grants, and tablespaces. Schema and full dumps can replace
 objects included in the dump. Data-only imports add rows to an existing
 schema. Partial table dumps may depend on other objects in the destination.
 
-SQL errors stop the command, though earlier statements may already have
-committed. Database backups, S3 uploads, rolling copies, restores, and direct
-transfers stream SQL in chunks. MySQL DEFINER cleanup preserves non-UTF-8
-binary literals. MariaDB-specific clients and flags are unsupported.
+Opsync rejects empty SQL payloads. SQL and decompression errors stop the
+command, though earlier statements may already have committed. Database
+backups, S3 uploads, rolling copies, restores, and direct transfers stream
+SQL in chunks. MySQL DEFINER cleanup preserves non-UTF-8 binary literals
+and the view’s `SQL SECURITY` mode. MariaDB-specific clients and flags are
+unsupported.
 
 ## n8n
 
@@ -322,7 +359,12 @@ instance with a different key, `--decrypted` exports credentials in plaintext.
 Protect that archive as a secret.
 
 By default, restores import credentials before workflows. Use `--only workflows`
-or `--only credentials` to import just one. Imported items retain their IDs, so
+or `--only credentials` to import just one. Before the first import, Opsync
+checks the selected payloads’ basic structure and compares their item counts
+with the archive manifest when present. Legacy archives without a manifest
+are accepted. The two imports are separate operations. If the workflow import
+fails after credentials were imported, the report identifies the completed
+credential import. Imported items retain their IDs, so
 a matching ID can overwrite an existing item. Temporary container files are
 cleaned up on failure. See the [n8n server CLI documentation](https://docs.n8n.io/hosting/cli-commands/).
 
@@ -391,7 +433,9 @@ accepts S3 requests. No AWS account or application configuration is needed.
 
 The PostgreSQL suite also dumps a fixture database with gzip, uploads it to Garage,
 downloads it, and restores it into another database. Assertions check the restored
-rows, JSON values, function behavior, and identity sequence state.
+rows, JSON values, function behavior, and identity sequence state. A separate
+CLI test streams 600,000 rows through `db backup-s3` and `db restore-s3` and
+checks the restored row count and every payload.
 
 Run all of these with Docker Compose v2 available:
 
@@ -425,13 +469,13 @@ mount is the read-only [`tests/fixtures/garage.toml`](tests/fixtures/garage.toml
 test configuration. No application data directories are mounted. Docker Compose
 v2 is required, and images may be downloaded on the first run.
 
-These tests invoke application functions, native clients and the S3 adapter;
-they do not exercise every CLI option or the S3 CLI command handlers.
+These tests exercise application functions, native clients, the S3 adapter
+and the PostgreSQL S3 CLI commands. Coverage varies by command and option.
 
 | Service | Fixture | What the round trips check |
 | --- | --- | --- |
 | PostgreSQL | `postgres:18` | Schema/full/data dumps, gzip, tables/views/functions, identity sequence state, constraints, table inclusion/exclusion, streaming transfers, and export/import failures. SQL-error tests also check the documented partial-restore behavior. |
-| MySQL | `mysql:8.0.46` | Compressed dump/restore with tables and views, preservation of literal DEFINER text in a row, and transfers using per-profile container settings. |
+| MySQL | `mysql:8.0.46` | Compressed dumps, view security modes, trigger and routine scope, table exclusions, binary and literal row data, and full table transfers. |
 | n8n | `docker.n8n.io/n8nio/n8n:2.34.6` | Empty-instance exports, workflow/credential import and export, decrypted credential contents, archive extraction, and re-import using the container's configured user. |
 | S3 | `dxflrs/garage:v2.3.0` | Upload/download/delete, multipart uploads, pagination, retention, invalid signatures, and a PostgreSQL dump/restore through S3. |
 

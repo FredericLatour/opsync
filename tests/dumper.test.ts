@@ -65,7 +65,8 @@ describe("stripDefiners", () => {
         expect(cleaned).toContain("CREATE FUNCTION `my_fn`()");
         expect(cleaned).toContain("CREATE VIEW `my_view` AS SELECT 1;");
         expect(cleaned).toContain("/*!50003 CREATE TRIGGER `my_trig` BEFORE INSERT ON `t` FOR EACH ROW BEGIN END */");
-        expect(cleaned).not.toContain("DEFINER");
+        expect(cleaned).not.toContain("DEFINER=");
+        expect(cleaned).toContain("/*!50013 SQL SECURITY DEFINER */");
     });
 
     it("preserves raw non-UTF-8 binary bytes when stripping DEFINER clauses from Uint8Array dumps", () => {
@@ -87,7 +88,7 @@ describe("stripDefiners", () => {
             rawBinaryHashA,
             middleA,
             rawBinaryHashB,
-            enc.encode("', 'row2');\n\nCREATE VIEW `v` AS SELECT 1;\n"),
+            enc.encode("', 'row2');\n/*!50013 SQL SECURITY DEFINER */\nCREATE VIEW `v` AS SELECT 1;\n"),
         ]);
 
         expect(Buffer.from(cleaned).equals(expected)).toBe(true);
@@ -125,4 +126,19 @@ describe("backup data integrity", () => {
         expect(buildPrefix({ tables: ["users,orders"], database: "app" })).toBe("users_orders_");
         expect(() => buildPrefix({ filePrefix: "../../private", database: "app" })).toThrow("filename");
     });
+});
+
+it("retains the security clause and adjacent executable SQL across chunk boundaries", async () => {
+    for (const security of ["INVOKER", "DEFINER"]) {
+        const input = "/*!50001 CREATE */ /*!50013 DEFINER=`root`@`%` SQL SECURITY " + security + " */ /*!50001 VIEW `v` AS SELECT 1 */;";
+        const expected = "/*!50001 CREATE */ /*!50013 SQL SECURITY " + security + " */ /*!50001 VIEW `v` AS SELECT 1 */;";
+        expect(stripDefiners(input)).toBe(expected);
+        for (const size of [1, 7, 64]) {
+            expect(await streamStrip(Buffer.from(input), size)).toEqual(new Uint8Array(Buffer.from(expected)));
+        }
+    }
+    expect(stripDefiners("/*!50020 DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 */")).toBe(
+        "/*!50020 PROCEDURE p() SELECT 1 */",
+    );
+    expect(stripDefiners("/*!50017 DEFINER=`a`@`b`*/")).toBe("/*!50017 */");
 });

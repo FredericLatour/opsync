@@ -68,9 +68,11 @@ export class LocalStorage implements StorageAdapter {
         const filePrefix = lastSlash >= 0 ? prefix.slice(lastSlash + 1) : prefix;
         const dir = dirPart ? join(this.baseDir, dirPart) : this.baseDir;
         try {
-            const entries = await readdir(dir);
+            const entries = await readdir(dir, { withFileTypes: true });
             const prefixPath = dirPart ? `${dirPart}/` : "";
-            return entries.filter((e) => e.startsWith(filePrefix)).map((e) => `${prefixPath}${e}`);
+            return entries
+                .filter((entry) => entry.isFile() && entry.name.startsWith(filePrefix))
+                .map((entry) => `${prefixPath}${entry.name}`);
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
             throw error;

@@ -1,115 +1,65 @@
-import { buildPrefix } from "../db/dumper";
-import { type BackupFileEntry, findLatestBackup, listBackups, listRootBackups } from "../db/restorer";
-import { assertSafePathSegment } from "../files";
+import { type Command, Option } from "commander";
 import type { OutputFormat } from "../reporter";
-import type { StorageAdapter } from "../storage";
+import { LocalStorage, S3Storage, type StorageAdapter } from "../storage";
+import { type CliContext, requireS3Profile } from "./context";
 
 export const DB_CONTAINER_HELP =
     "Run the database client in a running container by name, ID, or quoted * glob (defaults to [db.<label>].container)";
 export const N8N_CONTAINER_HELP =
     "Running n8n container name, ID, or quoted * glob (required for backups and restores unless set in [backup_n8n].container)";
 
-export function resolveRestorePrefix(filePrefix: string | undefined, fallbackName: string): string {
-    if (filePrefix === "") return "";
-    return buildPrefix({ filePrefix, database: fallbackName });
+export const backends = ["s3", "folder"] as const;
+export type Backend = typeof backends[number];
+export type Service = "db" | "n8n";
+
+export interface StorageOptions {
+    dir?: string;
+    s3?: string;
+    s3Prefix?: string;
+    tmpDir?: string;
+    container?: string;
+    filePrefix?: string;
+    format: OutputFormat;
 }
 
-export function formatStorageKeySource(
-    key: string,
-    target: { s3Label?: string; baseDir?: string },
-): string {
-    const [folderTier, ...fileRest] = key.split("/");
-    const fileOnly = fileRest.length > 0 ? fileRest.join("/") : undefined;
-    if (target.s3Label) {
-        return fileOnly
-            ? `S3 [\`${target.s3Label}\`] folder \`${folderTier}\`, file \`${fileOnly}\``
-            : `S3 [\`${target.s3Label}\`] file \`${key}\``;
-    }
-    if (target.baseDir) {
-        return fileOnly
-            ? `folder \`${target.baseDir}/${folderTier}\`, file \`${fileOnly}\``
-            : `folder \`${target.baseDir}\`, file \`${key}\``;
-    }
-    return fileOnly ? `folder \`${folderTier}\`, file \`${fileOnly}\`` : `Local file \`${key}\``;
+export interface StorageTarget {
+    storage?: StorageAdapter;
+    s3Label?: string;
+    baseDir?: string;
+    tmpDir: string;
 }
 
-export function formatLocalPathSource(filePath: string): string {
-    if (filePath.includes("/")) {
-        const lastSlash = filePath.lastIndexOf("/");
-        const folder = filePath.slice(0, lastSlash);
-        const file = filePath.slice(lastSlash + 1);
-        return `folder \`${folder}\`, file \`${file}\``;
+export function addStorageOptions(cmd: Command, backend: Backend, service: Service, operation: "backup" | "restore") {
+    const n8n = service === "n8n";
+    const section = n8n ? "backup_n8n" : `backup_${backend}`;
+    if (backend === "s3") {
+        cmd.option("--s3 <label>", `S3 profile (defaults to [${section}].s3${n8n ? " or [backup_s3].s3" : ""})`)
+            .option("--s3-prefix <path>", `Key prefix in the bucket (defaults to [${section}].prefix)`);
+    } else {
+        cmd.option("--dir <path>", `Backup directory (defaults to [${section}].dir)`);
     }
-    return `Local file \`${filePath}\``;
+    if ((n8n && operation === "restore") || (backend === "s3" && operation === "backup")) {
+        cmd.option("--tmp-dir <path>", `Local staging directory (defaults to [${section}].tmp_dir)`);
+    }
+    if (n8n) cmd.option("--user <uid-or-name>", "User inside the n8n container (defaults to its configured user)");
+    const prefix = n8n ? "n8n_" : operation === "backup" ? "database name or selected tables" : "target database name";
+    return cmd.option("-c, --container <selector>", n8n ? N8N_CONTAINER_HELP : DB_CONTAINER_HELP)
+        .option("--file-prefix <prefix>", `Backup filename prefix (defaults to ${prefix})`)
+        .addOption(new Option("--format <format>", "Output reporting format").choices(["markdown", "json", "text"]).default("markdown"));
 }
 
-export async function collectBackups(
-    storage: StorageAdapter,
-    prefix: string,
-    folders: { daily: string; monthly: string },
-    extensions: string[],
-): Promise<BackupFileEntry[]> {
-    const [tiered, root] = await Promise.all([
-        listBackups(storage, prefix, folders, extensions),
-        listRootBackups(storage, prefix, extensions),
-    ]);
-    return [...root, ...tiered];
+export function resolveStorage(ctx: CliContext, backend: Backend, service: Service, opts: StorageOptions): StorageTarget {
+    const { backup_s3, backup_folder, backup_n8n } = ctx.settings;
+    const n8n = service === "n8n";
+    const defaults = n8n ? backup_n8n : backup_s3;
+    const tmpDir = opts.tmpDir ?? defaults.tmp_dir;
+    if (backend === "folder") {
+        const baseDir = opts.dir ?? (n8n ? backup_n8n.dir : backup_folder.dir);
+        return { baseDir, storage: baseDir ? new LocalStorage(baseDir) : undefined, tmpDir };
+    }
+    const { label, config } = requireS3Profile(ctx, opts.s3 ?? defaults.s3 ?? backup_s3.s3,
+        n8n ? "'s3' in [backup_n8n] or [backup_s3]" : "'s3' in [backup_s3]");
+    return { storage: new S3Storage(config, opts.s3Prefix ?? defaults.prefix), s3Label: label, tmpDir };
 }
 
-export function printBackupList(
-    backups: BackupFileEntry[],
-    opts: {
-        format: OutputFormat;
-        prefix: string;
-        emptyNoun: string;
-        headingNoun: string;
-    },
-): void {
-    if (opts.format === "json") {
-        console.log(JSON.stringify(backups, null, 2));
-        return;
-    }
-    if (backups.length === 0) {
-        console.log(`ℹ️  No ${opts.emptyNoun} found matching prefix '${opts.prefix}'.`);
-        return;
-    }
-    if (opts.format === "text") {
-        console.log(`Available ${opts.headingNoun} (${backups.length}):`);
-        for (const b of backups) {
-            const gzTag = b.isGzip ? " [gzip]" : "";
-            console.log(`  - [${b.folder}] ${b.filename}${gzTag}`);
-        }
-        return;
-    }
-    console.log(`📦 **Available ${opts.headingNoun}** (${backups.length}):  `);
-    for (const b of backups) {
-        const gzTag = b.isGzip ? " [gzip]" : "";
-        console.log(`  - [\`${b.folder}\`] \`${b.filename}\`${gzTag}  `);
-    }
-}
-
-export async function resolveLatestBackupKey(
-    storage: StorageAdapter,
-    prefix: string,
-    opts: { folder?: string; dailyFolder: string },
-    extensions: string[],
-): Promise<string | undefined> {
-    if (opts.folder) {
-        const safeFolder = assertSafePathSegment(opts.folder, "Folder");
-        return await findLatestBackup(storage, safeFolder, prefix, extensions);
-    }
-
-    const [folderKey, rootBackups] = await Promise.all([
-        findLatestBackup(storage, opts.dailyFolder, prefix, extensions),
-        listRootBackups(storage, prefix, extensions),
-    ]);
-    const rootKey = rootBackups[0]?.key;
-
-    if (folderKey && rootKey) {
-        const folderFilename = folderKey.startsWith(`${opts.dailyFolder}/`)
-            ? folderKey.slice(opts.dailyFolder.length + 1)
-            : folderKey;
-        return rootKey >= folderFilename ? rootKey : folderKey;
-    }
-    return folderKey ?? rootKey;
-}
+export { resolveLatestBackupKey } from "../catalog";

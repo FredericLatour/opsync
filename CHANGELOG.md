@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserved MySQL view security modes and limited trigger and routine definitions to the appropriate dump modes. Explicit table exclusions take precedence, and empty selections fail.
+- Protected newly published backups from pruning, isolated SQL and archive retention, and added time-ordered suffixes with legacy filename support.
+- Unified folder and S3 selection and reporting. Relative keys use the backup directory when configured. Use `./` for a direct working-directory file. `--latest` rejects empty prefixes.
+- Fixed restore hangs on damaged gzip input and early client exits. Empty SQL payloads now fail.
+- Added n8n payload and manifest checks before import, plus progress reporting for partial imports and retention failures.
 - Updated the build and test toolchain to Bun 1.5.0 and TypeScript 7.1.2. `bun run lint` now uses Bun's built-in linter.
 
 ## 2.0.0

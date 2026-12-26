@@ -112,6 +112,21 @@ describe.skipIf(!s3Fixture)("Garage S3 integration", () => {
         expect(await retained.get(monthlyKey)).toEqual(payload);
     });
 
+    it("isolates archive types and protects a second publication in one second", async () => {
+        const retained = new S3Storage(requireFixture(), `${scope}/shared`);
+        const localPath = join(directory, "today.sql");
+        await Bun.write(localPath, "current");
+        const stamp = "daily/app_2026_12_24_00_00_00_";
+        const archive = stamp + "ffffffff.tar.gz";
+        await retained.put(archive, Buffer.from("archive"));
+        await retained.put(stamp + "eeeeeeee.sql.gz", Buffer.from("earlier"));
+        const result = await applyRolling({ storage: retained, localPath, prefix: "app_", keepLast: 1, keepMonths: 0,
+            filename: "app_2026_12_24_00_00_00_00000000.sql" });
+        expect(result.deletedDaily).toEqual([stamp + "eeeeeeee.sql.gz"]);
+        expect((await retained.list("daily/")).sort()).toEqual([archive, result.dailyKey].sort());
+        expect(await retained.get(result.dailyKey)).toEqual(new Uint8Array(Buffer.from("current")));
+    });
+
     it("rejects a request signed with the wrong secret instead of returning an empty listing", async () => {
         const fixture = requireFixture();
         const invalid = new S3Storage({ ...fixture, secretAccessKey: "invalid-fixture-secret" }, scope);

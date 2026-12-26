@@ -204,3 +204,64 @@ it("does not prune a longer profile prefix or unrelated files", async () => {
     expect(await storage.list("daily/")).toContain("daily/app_notes.txt");
     expect(await storage.list("daily/")).toContain("daily/app_other_2026_09_01_00_00_00.sql");
 });
+
+describe("publication integrity", () => {
+    const current = "app_2026_12_24_00_00_00_00000000.sql.gz";
+    const localPath = join(STAGING_DIR, "incoming");
+    const storage = new LocalStorage(TEST_DIR);
+    const opts = { prefix: "app_", storage, filename: current, localPath, keepLast: 1, keepMonths: 0 };
+    beforeEach(async () => { await Bun.write(localPath, "current"); });
+
+    for (const later of ["2026_12_24_00_00_00_ffffffff", "2027_01_01_00_00_00"]) {
+        it(`protects the published daily key even when an existing key sorts first (${later})`, async () => {
+            const older = `daily/app_${later}.sql`;
+            await storage.put(older, Buffer.from("previous"));
+            const result = await applyRolling(opts);
+            expect(result.deletedDaily).toEqual([older]);
+            expect(await storage.list("daily/")).toEqual([result.dailyKey]);
+            expect(await storage.get(result.dailyKey)).toEqual(new Uint8Array(Buffer.from("current")));
+        });
+    }
+
+    for (const [family, other] of [["sql", "tar"], ["tar", "sql"]] as const) {
+        it(`retains ${other} files independently when publishing ${family}`, async () => {
+            const daily = `daily/app_2026_01_01_00_00_00.${other}.gz`;
+            const month = new Date().toISOString().slice(0, 7).replace("-", "_");
+            const monthly = `monthly/app_${month}.${other}`;
+            const oldMonth = `monthly/app_2000_01.${other}.gz`;
+            for (const key of [daily, monthly, oldMonth]) await storage.put(key, Buffer.from("archive"));
+            const result = await applyRolling({ ...opts, keepMonths: 1, filename: current.replace("sql", family) });
+            expect(result.monthlyCreated).toBe(`monthly/app_${month}.${family}.gz`);
+            expect(result.deletedDaily).toEqual([]);
+            expect(result.deletedMonthly).toEqual([]);
+            for (const key of [daily, monthly, oldMonth]) expect(await storage.get(key)).toEqual(new Uint8Array(Buffer.from("archive")));
+        });
+    }
+
+    it("ignores directories named like backups", async () => {
+        await storage.mkdir("daily/app_2026_01_01_00_00_00.sql");
+        expect(await storage.list("daily/")).toEqual([]);
+    });
+
+    for (const failure of ["second deletion", "monthly upload"]) {
+        it(`carries actual publication progress through a failed ${failure}`, async () => {
+            const old = ["daily/app_2000_01_02_00_00_00.sql", "daily/app_2000_01_01_00_00_00.sql"];
+            for (const key of old) await storage.put(key, Buffer.from("previous"));
+            class FailingStorage extends LocalStorage {
+                override async delete(key: string) {
+                    if (failure === "second deletion" && key === old[1]) throw new Error(failure);
+                    await super.delete(key);
+                }
+                override async putFile(key: string, path: string) {
+                    if (key.startsWith("monthly/")) throw new Error(failure);
+                    await super.putFile(key, path);
+                }
+            }
+            const result = applyRolling({ ...opts, keepMonths: 1, storage: new FailingStorage(TEST_DIR) });
+            await expect(result).rejects.toMatchObject({
+                progress: { dailyKey: "daily/" + current, deletedDaily: failure === "second deletion" ? old.slice(0, 1) : old, deletedMonthly: [] },
+            });
+            expect((await storage.list("daily/")).sort()).toEqual(["daily/" + current, ...old.slice(failure === "second deletion" ? 1 : 2)].sort());
+        });
+    }
+});

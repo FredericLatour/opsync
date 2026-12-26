@@ -7,7 +7,7 @@ import {
     resolveDbContainer,
     resolveTransferContainers,
     streamDatabaseCommand,
-    tableNames,
+    selectedTables,
     transferDatabase,
 } from "../../db/client";
 import { executeRestore, prepareRestoreSqlStream } from "../../db/restorer";
@@ -40,11 +40,7 @@ export function registerDbTransferCommands(dbCmd: Command): void {
                 outPath = tables.pop() ?? opts.output;
             }
 
-            const tableList = tableNames(tables);
-            if (tableList.length === 0) {
-                console.error("❌ Error: At least one table name must be specified.");
-                process.exit(1);
-            }
+            const tableList = selectedTables(tables);
 
             const container = await resolveDbContainer(src, opts.container);
             confirmAction(
@@ -78,7 +74,7 @@ export function registerDbTransferCommands(dbCmd: Command): void {
 
     dbCmd
         .command("import")
-        .description("Import an asset file into a target environment container")
+        .description("Import a local SQL file into a target database")
         .argument("<target-env>", "Destination config keyword (from TOML)")
         .argument("<file-path>", "Path to the local source .sql file")
         .option("-c, --container <selector>", DB_CONTAINER_HELP)
@@ -87,10 +83,9 @@ export function registerDbTransferCommands(dbCmd: Command): void {
             const ctx = getCliContext();
             const tgt = ensureDbConfig(ctx, tgtEnv);
 
-            if (!(await Bun.file(filePath).exists())) {
-                console.error(`❌ Error: Input file context missing at path '${filePath}'`);
-                process.exit(1);
-            }
+            const file = Bun.file(filePath);
+            if (!(await file.exists())) throw new Error(`Input file not found at '${filePath}'.`);
+            if (file.size === 0) throw new Error("SQL backup is empty.");
 
             const container = await resolveDbContainer(tgt, opts.container);
             confirmAction(
@@ -103,8 +98,8 @@ export function registerDbTransferCommands(dbCmd: Command): void {
                 opts.yes,
             );
 
-            console.log("⏳ Injecting schema data layers...");
-            const rawStream = Bun.file(filePath).stream() as ReadableStream<Uint8Array>;
+            console.log("⏳ Importing SQL into the target database...");
+            const rawStream = file.stream();
             await executeRestore({
                 targetDb: tgt,
                 sqlStream: prepareRestoreSqlStream(rawStream, tgt.dialect),
@@ -115,9 +110,9 @@ export function registerDbTransferCommands(dbCmd: Command): void {
 
     dbCmd
         .command("dump-import")
-        .description("Pipe data directly across endpoints without local storage allocation")
-        .argument("<source-env>", "Source ecosystem to clone from")
-        .argument("<target-env>", "Destination ecosystem to overwrite")
+        .description("Replace selected tables with their schema and rows using a direct stream")
+        .argument("<source-env>", "Source database profile")
+        .argument("<target-env>", "Destination database profile")
         .argument("<tables...>", "Name(s) of the table(s) to transfer")
         .option("-c, --container <selector>", DB_CONTAINER_HELP)
         .option("--source-container <selector>", "Source client container name, ID, or quoted * glob (overrides --container)")
@@ -137,19 +132,14 @@ export function registerDbTransferCommands(dbCmd: Command): void {
                 if (src.dialect !== tgt.dialect) {
                     throw new Error("dump-import requires source and target profiles with the same dialect.");
                 }
-                const tableList = tableNames(tables);
-
-                if (tableList.length === 0) {
-                    console.error("❌ Error: At least one table name must be specified.");
-                    process.exit(1);
-                }
+                const tableList = selectedTables(tables);
 
                 const clients = await resolveTransferContainers(src, tgt, {
                     sourceContainer: opts.sourceContainer ?? container,
                     targetContainer: opts.targetContainer ?? container,
                 });
                 confirmAction(
-                    "DIRECT CROSS-ENVIRONMENT COPY (DEST STRUCT DELETION)",
+                    "REPLACE TARGET TABLES (SCHEMA AND ROWS)",
                     [
                         `Source client: ${clients.sourceContainer?.name ?? "native client"}`,
                         `Target client: ${clients.targetContainer?.name ?? "native client"}`,
@@ -160,7 +150,7 @@ export function registerDbTransferCommands(dbCmd: Command): void {
                     opts.yes,
                 );
 
-                console.log("⏳ Streaming chunks across target layers natively...");
+                console.log("⏳ Streaming tables to the target database...");
 
                 await transferDatabase(src, tgt, tableList, clients);
 

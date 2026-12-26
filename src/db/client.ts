@@ -24,6 +24,17 @@ export function tableNames(values: string[] = []): string[] {
     return values.flatMap((value) => value.split(/[,\s]+/)).filter(Boolean);
 }
 
+/** An absent allowlist means the whole database. An empty selection must never broaden the export. */
+export function selectedTables(tables: string[], ignoreTables?: string[]): string[];
+export function selectedTables(tables?: string[], ignoreTables?: string[]): string[] | undefined;
+export function selectedTables(tables?: string[], ignoreTables?: string[]): string[] | undefined {
+    if (tables === undefined) return undefined;
+    const excluded = new Set(tableNames(ignoreTables));
+    const selected = tableNames(tables).filter((table) => !excluded.has(table));
+    if (!selected.length) throw new Error("Select at least one table after applying exclusions.");
+    return selected;
+}
+
 function tablePattern(name: string): string {
     // pg_dump takes patterns, whereas the public table flags take identifiers.
     return name
@@ -61,7 +72,7 @@ export function buildDumpCommand(
     if (!["full", "schema", "data"].includes(opts.mode)) {
         throw new Error(`Unknown dump mode: ${opts.mode}`);
     }
-    const tables = tableNames(opts.tables);
+    const tables = selectedTables(opts.tables, opts.ignoreTables) ?? [];
     const ignored = tableNames(opts.ignoreTables);
     if (databaseDialect(db) === "pg") {
         const args = [
@@ -100,9 +111,10 @@ export function buildDumpCommand(
         "-u",
         db.user,
     ];
-    if (opts.includeRoutines !== false) args.push("--routines");
+    const routines = opts.mode !== "data" && (opts.includeRoutines ?? !tables.length);
+    args.push(routines ? "--routines" : "--skip-routines");
     if (opts.mode === "schema") args.push("--no-data");
-    if (opts.mode === "data") args.push("--no-create-info");
+    if (opts.mode === "data") args.push("--no-create-info", "--skip-triggers");
     args.push(...ignored.map((table) => `--ignore-table=${db.database}.${table}`));
     args.push(db.database, ...tables);
     return command(db, "mysqldump", args, opts.container);
@@ -204,19 +216,24 @@ export async function streamDatabaseRestore(
     try {
         proc = Bun.spawn({ cmd: plan.argv, env: plan.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     } catch {
+        await inputStream.cancel().catch(() => {});
         throw new Error(
             `Cannot start ${plan.label}. Install its native client or use --container with a running container containing it.`,
         );
     }
 
-    let importerExitedEarly = false;
-    const exitedPromise = proc.exited.then((code) => {
-        if (code !== 0) importerExitedEarly = true;
+    const reader = inputStream.getReader();
+    let pumping = true;
+    let closedEarly = false;
+    const exitedPromise = proc.exited.then(async (code) => {
+        if (pumping) {
+            closedEarly = true;
+            await reader.cancel().catch(() => {});
+        }
         return code;
     });
 
     const pump = (async () => {
-        const reader = inputStream.getReader();
         try {
             while (true) {
                 const { done, value } = await reader.read();
@@ -227,8 +244,10 @@ export async function streamDatabaseRestore(
                 }
             }
         } catch (error) {
-            if (!importerExitedEarly) throw error;
+            await reader.cancel(error).catch(() => {});
+            throw error;
         } finally {
+            pumping = false;
             reader.releaseLock();
             try {
                 proc.stdin.end();
@@ -248,6 +267,7 @@ export async function streamDatabaseRestore(
     const stderr = results[1]?.status === "fulfilled" ? results[1].value : "";
     if (code !== 0) throw failure(plan, code, stderr);
     if (results[3]?.status === "rejected") throw results[3].reason;
+    if (closedEarly) throw new Error(`${plan.label} exited before the SQL stream completed.`);
 }
 
 type TransferContainers = string | {
