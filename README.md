@@ -345,6 +345,7 @@ Run commands from the project root after installing dependencies with
 ```sh
 bun run test                 # self-contained tests; Docker suites normally skip
 bun run typecheck            # TypeScript checks only
+bun run lint                 # Bun's built-in linter for src, tests, and tooling
 bun run check                # typecheck, lint, and self-contained tests
 bun run test:integration     # real PostgreSQL, MySQL, n8n, and Garage S3 containers
 ```

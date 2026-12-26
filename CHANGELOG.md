@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated the build and test toolchain to Bun 1.5.0 and TypeScript 7.1.2. `bun run lint` now uses Bun's built-in linter.
+
 ## 2.0.0
 
 Initial open-source release under MIT.
