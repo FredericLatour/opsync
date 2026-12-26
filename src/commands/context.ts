@@ -44,19 +44,9 @@ export async function initializeCliContext(configPath: string | undefined, actio
 export function ensureDbConfig(ctx: CliContext, dbConfig: string): DbConfig {
     const config = ctx.settings.db[dbConfig];
     if (!config) {
-        console.error(`❌ Error: Db Configuration '${dbConfig}' is not defined in your ${ctx.configDisplayName}.`);
-        console.error(`Available options: ${Object.keys(ctx.settings.db).join(", ")}`);
-        process.exit(1);
-    }
-    return config;
-}
-
-export function ensureS3Config(ctx: CliContext, label: string): S3Config {
-    const config = ctx.settings.s3?.[label];
-    if (!config) {
-        console.error(`❌ Error: S3 configuration '${label}' is not defined in your ${ctx.configDisplayName}.`);
-        console.error(`Available options: ${Object.keys(ctx.settings.s3 ?? {}).join(", ") || "none"}`);
-        process.exit(1);
+        throw new Error(
+            `Database '${dbConfig}' is not defined in ${ctx.configDisplayName}. Available options: ${Object.keys(ctx.settings.db).join(", ") || "none"}`,
+        );
     }
     return config;
 }
@@ -66,23 +56,23 @@ export function requireS3Profile(
     label: string | undefined,
     tomlHint: string,
 ): { label: string; config: S3Config } {
+    const available = Object.keys(ctx.settings.s3).join(", ") || "none";
     if (!label) {
-        console.error("❌ Error: No S3 profile specified.");
-        console.error(`Please provide --s3 <profile> or define ${tomlHint} in your ${ctx.configDisplayName}.`);
-        const available = Object.keys(ctx.settings.s3 ?? {});
-        console.error(`Available S3 profiles: ${available.length > 0 ? available.join(", ") : "none configured"}`);
-        process.exit(1);
+        throw new Error(
+            `No S3 profile specified. Use --s3 <profile> or define ${tomlHint} in ${ctx.configDisplayName}. Available profiles: ${available}`,
+        );
     }
-    return { label, config: ensureS3Config(ctx, label) };
+    const config = ctx.settings.s3[label];
+    if (!config) throw new Error(`S3 profile '${label}' is not defined in ${ctx.configDisplayName}. Available profiles: ${available}`);
+    return { label, config };
 }
+
+export class ActionCancelled extends Error {}
 
 export function confirmAction(actionName: string, details: string[], skipPrompt = false, jsonMode = false): void {
     if (jsonMode) {
         if (!skipPrompt) {
-            console.error(
-                "❌ Error: Interactive confirmation cannot be used with --format json. Use -y / --yes to confirm.",
-            );
-            process.exit(1);
+            throw new Error("Interactive confirmation cannot be used with --format json. Use -y / --yes to confirm.");
         }
         return;
     }
@@ -94,8 +84,7 @@ export function confirmAction(actionName: string, details: string[], skipPrompt 
     }
 
     if (!process.stdin.isTTY) {
-        console.error("❌ Error: Interactive confirmation requires a TTY. Use -y / --yes to confirm non-interactively.");
-        process.exit(1);
+        throw new Error("Interactive confirmation requires a TTY. Use -y / --yes to confirm non-interactively.");
     }
 
     console.log(`⚠️  WARNING: DESTRUCTIVE OPERATION AHEAD`);
@@ -106,7 +95,6 @@ export function confirmAction(actionName: string, details: string[], skipPrompt 
 
     const answer = prompt("Are you sure you want to run this? (type 'yes' to confirm): ");
     if (answer?.trim().toLowerCase() !== "yes") {
-        console.log("❌ Operation canceled safely.");
-        process.exit(0);
+        throw new ActionCancelled("Operation canceled safely.");
     }
 }

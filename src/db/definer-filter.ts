@@ -135,8 +135,6 @@ type State =
     | "slash_pending"
     | "plain_block_comment"
     | "block_comment_bang"
-    | "exec_definer_check"
-    | "discard_block_comment"
     | "maybe_definer";
 
 /**
@@ -181,8 +179,7 @@ export class DefinerStripper {
         } else if (
             this.state === "dash_pending" ||
             this.state === "slash_pending" ||
-            this.state === "block_comment_bang" ||
-            this.state === "exec_definer_check"
+            this.state === "block_comment_bang"
         ) {
             this.flushPendingRaw(out);
         }
@@ -207,306 +204,142 @@ export class DefinerStripper {
         this.prevByte = b;
     }
 
+    private readonly replay: number[] = [];
+
     private step(b: number, out: number[]): void {
-        // Re-entry loop avoids recursion when buffered bytes are replayed.
-        const replay: number[] = [b];
-        while (replay.length > 0) {
-            const cur = replay.shift() ?? 0;
+        // A failed lookahead replays only the unconsumed bytes, without recursion.
+        this.consume(b, out);
+        while (this.replay.length) this.consume(this.replay.shift()!, out);
+    }
 
-            if (this.state === "quote") {
-                if (this.quoteMaybeDouble) {
-                    this.quoteMaybeDouble = false;
-                    if (cur === this.quoteChar) {
-                        this.emitByte(cur, out);
-                        continue;
-                    }
-                    this.state = "normal";
-                    replay.unshift(cur);
-                    continue;
-                }
-                this.emitByte(cur, out);
-                if (this.quoteEscaped) {
-                    this.quoteEscaped = false;
-                } else if (cur === 0x5c && this.quoteChar !== 0x60) {
-                    this.quoteEscaped = true;
-                } else if (cur === this.quoteChar) {
-                    this.quoteMaybeDouble = true;
-                }
-                continue;
-            }
-
-            if (this.state === "line_comment") {
-                this.emitByte(cur, out);
-                if (cur === 0x0a) this.state = "normal";
-                continue;
-            }
-
-            if (this.state === "plain_block_comment") {
-                this.emitByte(cur, out);
-                if (this.blockStarPending) {
-                    if (cur === 0x2f) {
-                        this.blockStarPending = false;
-                        this.state = "normal";
-                    } else {
-                        this.blockStarPending = cur === 0x2a;
-                    }
-                } else if (cur === 0x2a) {
-                    this.blockStarPending = true;
-                }
-                continue;
-            }
-
-            if (this.state === "discard_block_comment") {
-                if (this.blockStarPending) {
-                    if (cur === 0x2f) {
-                        this.blockStarPending = false;
-                        this.state = "normal";
-                        this.prevByte = 0x20;
-                    } else {
-                        this.blockStarPending = cur === 0x2a;
-                    }
-                } else if (cur === 0x2a) {
-                    this.blockStarPending = true;
-                }
-                continue;
-            }
-
-            if (this.state === "dash_pending") {
-                this.pending.push(cur);
-                if (this.pending.length === 2) {
-                    if (cur !== 0x2d) {
-                        const rest = this.pending.slice(1);
-                        this.emitByte(this.pending[0] ?? 0x2d, out);
-                        this.pending = [];
-                        this.state = "normal";
-                        replay.unshift(...rest);
-                    }
-                    continue;
-                }
-                // length === 3: `--` + third byte
-                if (isAsciiSpace(cur)) {
-                    for (const x of this.pending) this.emitByte(x, out);
-                    this.pending = [];
-                    this.state = cur === 0x0a ? "normal" : "line_comment";
-                } else {
-                    const rest = this.pending.slice(1);
-                    this.emitByte(this.pending[0] ?? 0x2d, out);
-                    this.pending = [];
-                    this.state = "normal";
-                    replay.unshift(...rest);
-                }
-                continue;
-            }
-
-            if (this.state === "slash_pending") {
-                if (cur === 0x2a) {
-                    this.pending.push(cur); // now ['/', '*']
+    private consume(b: number, out: number[]): void {
+        switch (this.state) {
+            case "quote":
+                return this.quoted(b, out);
+            case "line_comment":
+                this.emitByte(b, out);
+                if (b === 0x0a) this.state = "normal";
+                return;
+            case "plain_block_comment":
+                this.emitByte(b, out);
+                if (this.blockStarPending && b === 0x2f) this.state = "normal";
+                this.blockStarPending = b === 0x2a;
+                return;
+            case "dash_pending":
+                return this.dash(b, out);
+            case "slash_pending":
+                if (b === 0x2a) {
+                    this.pending.push(b);
                     this.state = "block_comment_bang";
                 } else {
-                    this.emitByte(0x2f, out);
-                    this.pending = [];
-                    this.state = "normal";
-                    replay.unshift(cur);
+                    this.flushPendingRaw(out);
+                    this.replay.unshift(b);
                 }
-                continue;
-            }
+                return;
+            case "block_comment_bang":
+                return this.blockHeader(b, out);
+            case "maybe_definer":
+                return this.clause(b, out);
+            case "normal":
+                return this.normal(b, out);
+        }
+    }
 
-            if (this.state === "block_comment_bang") {
-                this.pending.push(cur);
-                // pending starts with ['/', '*']
-                if (this.pending.length === 3) {
-                    if (cur !== 0x21) {
-                        // Plain block comment `/*...`
-                        for (const x of this.pending) this.emitByte(x, out);
-                        this.pending = [];
-                        this.state = "plain_block_comment";
-                        this.blockStarPending = cur === 0x2a;
-                    }
-                    continue;
-                }
-                if (this.pending.length === 4) {
-                    if (!isAsciiDigit(cur)) {
-                        for (const x of this.pending) this.emitByte(x, out);
-                        this.pending = [];
-                        this.state = "plain_block_comment";
-                        this.blockStarPending = cur === 0x2a;
-                    }
-                    continue;
-                }
-                // Reading version digits after `/*!`
-                if (isAsciiDigit(cur) && this.pending.length < 16) {
-                    continue;
-                }
-                if (isAsciiSpace(cur)) {
-                    const versionLen = this.pending.length - 4; // excludes '/', '*', '!', and trailing space
-                    const isDefinerVersion =
-                        versionLen === 5 &&
-                        this.pending[3] === 0x35 &&
-                        this.pending[4] === 0x30 &&
-                        this.pending[5] === 0x30 &&
-                        ((this.pending[6] === 0x31 && this.pending[7] === 0x33) ||
-                            (this.pending[6] === 0x32 && this.pending[7] === 0x30));
-                    if (isDefinerVersion) {
-                        this.state = "exec_definer_check";
-                    } else {
-                        for (const x of this.pending) this.emitByte(x, out);
-                        this.pending = [];
-                        this.state = "normal";
-                        this.inExecComment = true;
-                        this.execStarPending = false;
-                    }
-                    continue;
-                }
-                // Not a versioned executable comment (e.g. `/*!50013*/` or non-space after digits)
-                const endsHere = this.pending[this.pending.length - 2] === 0x2a && cur === 0x2f;
-                for (const x of this.pending) this.emitByte(x, out);
-                this.pending = [];
-                this.state = endsHere ? "normal" : "plain_block_comment";
-                this.blockStarPending = !endsHere && cur === 0x2a;
-                continue;
-            }
-
-            if (this.state === "exec_definer_check") {
-                this.pending.push(cur);
-                // pending = ['/', '*', '!', '5', '0', '0', '1', '3', space, ...body]
-                const bodyStart = skipSpaces(this.pending, 8);
-                if (bodyStart >= this.pending.length) {
-                    if (this.pending.length > MAX_CANDIDATE_BYTES) {
-                        for (const x of this.pending) this.emitByte(x, out);
-                        this.pending = [];
-                        this.state = "normal";
-                        this.inExecComment = true;
-                    }
-                    continue;
-                }
-                const rem = this.pending.length - bodyStart;
-                const kw = "definer";
-                let kwOk = true;
-                for (let k = 0; k < Math.min(rem, kw.length); k++) {
-                    if (toLowerAscii(this.pending[bodyStart + k] ?? -1) !== kw.charCodeAt(k)) {
-                        kwOk = false;
-                        break;
-                    }
-                }
-                if (!kwOk) {
-                    const headerEnd = 9; // through first space after `/*!50013`
-                    for (let k = 0; k < headerEnd; k++) this.emitByte(this.pending[k] ?? 0, out);
-                    const tail = this.pending.slice(headerEnd);
-                    this.pending = [];
-                    this.state = "normal";
-                    this.inExecComment = true;
-                    this.execStarPending = false;
-                    replay.unshift(...tail);
-                    continue;
-                }
-                if (rem < kw.length) continue;
-                const afterKw = skipSpaces(this.pending, bodyStart + kw.length);
-                if (afterKw >= this.pending.length) {
-                    if (this.pending.length > MAX_CANDIDATE_BYTES) {
-                        for (const x of this.pending) this.emitByte(x, out);
-                        this.pending = [];
-                        this.state = "normal";
-                        this.inExecComment = true;
-                    }
-                    continue;
-                }
-                if (this.pending[afterKw] === 0x3d) {
-                    // Confirmed `/*!50013 DEFINER=...` — discard until `*/`
-                    this.pending = [];
-                    this.state = "discard_block_comment";
-                    this.blockStarPending = false;
-                    continue;
-                }
-                // Not `DEFINER=` — emit header and replay body inside exec comment
-                const headerEnd = 9;
-                for (let k = 0; k < headerEnd; k++) this.emitByte(this.pending[k] ?? 0, out);
-                const tail = this.pending.slice(headerEnd);
-                this.pending = [];
+    private quoted(b: number, out: number[]): void {
+        if (this.quoteMaybeDouble) {
+            this.quoteMaybeDouble = false;
+            if (b === this.quoteChar) this.emitByte(b, out);
+            else {
                 this.state = "normal";
-                this.inExecComment = true;
-                this.execStarPending = false;
-                replay.unshift(...tail);
-                continue;
+                this.replay.unshift(b);
             }
+            return;
+        }
+        this.emitByte(b, out);
+        if (this.quoteEscaped) this.quoteEscaped = false;
+        else if (b === 0x5c && this.quoteChar !== 0x60) this.quoteEscaped = true;
+        else if (b === this.quoteChar) this.quoteMaybeDouble = true;
+    }
 
-            if (this.state === "maybe_definer") {
-                this.pending.push(cur);
-                const res = tryParseDefinerClause(this.pending, false);
-                if (res.status === "need_more" && this.pending.length < MAX_CANDIDATE_BYTES) {
-                    continue;
-                }
-                if (res.status === "match") {
-                    const tail = this.pending.slice(res.end);
-                    this.pending = [];
-                    this.state = "normal";
-                    this.prevByte = 0x20;
-                    replay.unshift(...tail);
-                    continue;
-                }
-                // Failed to match: emit first byte ('D'/'d'), replay remainder
-                const first = this.pending[0] ?? 0;
-                const tail = this.pending.slice(1);
-                this.emitByte(first, out);
-                this.pending = [];
-                this.state = "normal";
-                replay.unshift(...tail);
-                continue;
+    private dash(b: number, out: number[]): void {
+        this.pending.push(b);
+        if (this.pending.length === 2 && b === 0x2d) return;
+        // A MySQL line comment requires whitespace after the second dash.
+        if (this.pending.length === 3 && isAsciiSpace(b)) {
+            this.flushPendingRaw(out);
+            if (b !== 0x0a) this.state = "line_comment";
+            return;
+        }
+        this.emitByte(0x2d, out);
+        this.replay.unshift(...this.pending.slice(1));
+        this.pending = [];
+        this.state = "normal";
+    }
+
+    private blockHeader(b: number, out: number[]): void {
+        this.pending.push(b);
+        const length = this.pending.length;
+        if (length === 3 && b === 0x21) return;
+        if (length >= 4 && length < 16 && isAsciiDigit(b)) return;
+        this.flushPendingRaw(out);
+        if (length > 4 && isAsciiSpace(b)) {
+            // Executable comments may contain SQL SECURITY and other DDL after
+            // the account. Scan the body exactly as we would ordinary SQL.
+            this.inExecComment = true;
+            this.execStarPending = false;
+        } else {
+            this.state = "plain_block_comment";
+            this.blockStarPending = b === 0x2a;
+        }
+    }
+
+    private clause(b: number, out: number[]): void {
+        this.pending.push(b);
+        const result = tryParseDefinerClause(this.pending, false);
+        if (result.status === "need_more" && this.pending.length < MAX_CANDIDATE_BYTES) return;
+        if (result.status === "match") {
+            this.prevByte = 0x20;
+            this.replay.unshift(...this.pending.slice(result.end));
+        } else {
+            this.emitByte(this.pending[0]!, out);
+            this.replay.unshift(...this.pending.slice(1));
+        }
+        this.pending = [];
+        this.state = "normal";
+    }
+
+    private normal(b: number, out: number[]): void {
+        if (this.execStarPending) {
+            this.emitByte(0x2a, out);
+            this.execStarPending = false;
+            if (b === 0x2f) {
+                this.emitByte(b, out);
+                this.inExecComment = false;
+                return;
             }
-
-            // ── state === "normal" (either top-level or inside an executable comment) ──
-            if (this.inExecComment) {
-                if (this.execStarPending) {
-                    if (cur === 0x2f) {
-                        this.emitByte(0x2a, out);
-                        this.emitByte(0x2f, out);
-                        this.execStarPending = false;
-                        this.inExecComment = false;
-                        continue;
-                    }
-                    this.emitByte(0x2a, out);
-                    this.execStarPending = false;
-                    // Fall through to process `cur`
-                }
-                if (cur === 0x2a) {
-                    this.execStarPending = true;
-                    continue;
-                }
-            }
-
-            if (cur === 0x27 || cur === 0x22 || cur === 0x60) {
-                this.emitByte(cur, out);
-                this.state = "quote";
-                this.quoteChar = cur;
-                this.quoteEscaped = false;
-                this.quoteMaybeDouble = false;
-                continue;
-            }
-
-            if (cur === 0x23) {
-                this.emitByte(cur, out);
-                this.state = "line_comment";
-                continue;
-            }
-
-            if (cur === 0x2d) {
-                this.pending = [0x2d];
-                this.state = "dash_pending";
-                continue;
-            }
-
-            if (!this.inExecComment && cur === 0x2f) {
-                this.pending = [0x2f];
-                this.state = "slash_pending";
-                continue;
-            }
-
-            if ((cur === 0x44 || cur === 0x64) && (this.prevByte < 0 || !isWordOrDollar(this.prevByte))) {
-                this.pending = [cur];
-                this.state = "maybe_definer";
-                continue;
-            }
-
-            this.emitByte(cur, out);
+        }
+        if (this.inExecComment && b === 0x2a) {
+            this.execStarPending = true;
+        } else if (b === 0x27 || b === 0x22 || b === 0x60) {
+            this.emitByte(b, out);
+            this.state = "quote";
+            this.quoteChar = b;
+            this.quoteEscaped = false;
+            this.quoteMaybeDouble = false;
+        } else if (b === 0x23) {
+            this.emitByte(b, out);
+            this.state = "line_comment";
+        } else if (b === 0x2d) {
+            this.pending = [b];
+            this.state = "dash_pending";
+        } else if (!this.inExecComment && b === 0x2f) {
+            this.pending = [b];
+            this.state = "slash_pending";
+        } else if (toLowerAscii(b) === 0x64 && !isWordOrDollar(this.prevByte)) {
+            this.pending = [b];
+            this.state = "maybe_definer";
+        } else {
+            this.emitByte(b, out);
         }
     }
 }

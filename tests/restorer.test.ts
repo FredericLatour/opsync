@@ -1,3 +1,5 @@
+import { streamDatabaseRestore } from "../src/db/client";
+import { resolveLatestBackupKey } from "../src/commands/shared";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -194,3 +196,74 @@ describe("listBackups and findLatestBackup", () => {
         expect(await new Response(stream).text()).toBe("SELECT 42;\n");
     });
 });
+
+describe("SQL stream failures", () => {
+    for (const dialect of ["pg", "mysql"] as const) {
+        it(`rejects zero-byte and compressed empty ${dialect} inputs before writing any SQL`, async () => {
+            for (const bytes of [new Uint8Array(), Bun.gzipSync("")]) {
+                const stream = prepareRestoreSqlStream(await streamFromBytes(bytes), dialect);
+                await expect(stream.getReader().read()).rejects.toThrow(/empty/i);
+                expect(() => prepareRestoreSql(bytes, dialect)).toThrow(/empty/i);
+            }
+        });
+    }
+
+    it("cancels the original source when an importer fails during an outstanding read", async () => {
+        for (const firstChunk of [Buffer.from("SELECT 1;"), Bun.gzipSync("SELECT 1;").slice(0, 12)]) {
+            let cancelled = false;
+            const source = new ReadableStream<Uint8Array>({
+                start(c) { c.enqueue(firstChunk); },
+                cancel() { cancelled = true; },
+            });
+            const plan = {
+                argv: [process.execPath, "-e", "console.error('import failed');process.exit(7)"],
+                label: "fixture", env: process.env, password: "",
+            };
+            await expect(streamDatabaseRestore(plan, prepareRestoreSqlStream(source, "pg"))).rejects.toThrow(/import failed/);
+            expect(cancelled).toBe(true);
+        }
+    }, 3000);
+
+    it("propagates a failed source without appending a commit", async () => {
+        let first = true;
+        const source = new ReadableStream<Uint8Array>({
+            pull(c) {
+                if (first) c.enqueue(Buffer.from("SELECT 1;"));
+                else c.error(new Error("download failed"));
+                first = false;
+            },
+        });
+        const chunks: string[] = [];
+        const read = async () => {
+            for await (const chunk of prepareRestoreSqlStream(source)) chunks.push(Buffer.from(chunk).toString());
+        };
+        await expect(read()).rejects.toThrow("download failed");
+        expect(chunks.join("")).not.toContain("COMMIT");
+    });
+});
+
+it("uses the time-ordered suffix across root and rolling backups and still finds legacy names", async () => {
+    const storage = new LocalStorage(TEST_DIR);
+    const base = "app_2026_12_24_00_00_00";
+    const latest = base + "_01a2b00d76c67223961b8288538e133f.sql.gz";
+    await storage.put(latest, Buffer.from("today"));
+    await storage.put("daily/" + base + "_01a2b00d76c67222961b8288538e133f.sql", Buffer.from("earlier"));
+    await storage.put("daily/" + base + "_ffffffff.sql", Buffer.from("legacy"));
+    await storage.put("daily/app_2026_12_23_00_00_00.sql", Buffer.from("older"));
+    expect(await resolveLatestBackupKey(storage, "app_", { dailyFolder: "daily" }, [".sql", ".sql.gz"])).toBe(latest);
+    expect(await listBackups(storage, "app_")).toHaveLength(3);
+});
+
+it("releases the original reader when the SQL stream ends", async () => {
+    for (const input of [Buffer.from("SELECT 1;"), Bun.gzipSync("SELECT 1;")]) {
+        const source = await streamFromBytes(input, 3);
+        expect(await new Response(prepareRestoreSqlStream(source, "pg")).text()).toBe("SELECT 1;");
+        expect(source.locked).toBe(false);
+    }
+});
+
+it("does not report success when the importer closes before input completes", async () => {
+    const source = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Buffer.from("SELECT 1;")); } });
+    const plan = { argv: [process.execPath, "-e", "process.exit(0)"], label: "fixture", env: process.env, password: "" };
+    await expect(streamDatabaseRestore(plan, source)).rejects.toThrow(/before/i);
+}, 3000);

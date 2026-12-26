@@ -1,22 +1,27 @@
+import type { BackupSource } from "./catalog";
+import type { DatabaseMode } from "./db/client";
+
 export type OutputFormat = "markdown" | "text" | "json";
 
-export interface BackupResult {
-    dialect?: "mysql" | "pg";
+export interface BackupPublication {
     status: "success" | "error";
-    dbLabel: string;
-    database: string;
     s3Label?: string;
     destFolder?: string;
-    mode: "full" | "schema" | "data";
-    gzip?: boolean;
     rolling: boolean;
-    /** Absolute local path of the dump file (no-rolling) or the key in daily/ (rolling). */
     outputFile: string;
     monthlyCreated?: string;
     deletedDaily: string[];
     deletedMonthly: string[];
     durationMs: number;
     error?: string;
+}
+
+export interface BackupResult extends BackupPublication {
+    dialect?: "mysql" | "pg";
+    dbLabel: string;
+    database: string;
+    mode: DatabaseMode;
+    gzip?: boolean;
 }
 
 export function formatDuration(ms: number): string {
@@ -48,98 +53,87 @@ function stripMarkdown(text: string): string {
         .join("\n");
 }
 
+export function formatStorageKeySource(
+    key: string,
+    target: { s3Label?: string; baseDir?: string },
+): string {
+    const [folderTier, ...fileRest] = key.split("/");
+    const fileOnly = fileRest.length > 0 ? fileRest.join("/") : undefined;
+    if (target.s3Label) {
+        return fileOnly
+            ? `S3 [\`${target.s3Label}\`] folder \`${folderTier}\`, file \`${fileOnly}\``
+            : `S3 [\`${target.s3Label}\`] file \`${key}\``;
+    }
+    if (target.baseDir) {
+        return fileOnly
+            ? `folder \`${target.baseDir}/${folderTier}\`, file \`${fileOnly}\``
+            : `folder \`${target.baseDir}\`, file \`${key}\``;
+    }
+    return fileOnly ? `folder \`${folderTier}\`, file \`${fileOnly}\`` : `Local file \`${key}\``;
+}
+
+function formatPath(path: string, singleFileLabel = "file "): string {
+    const slash = path.lastIndexOf("/");
+    if (slash < 0) return `${singleFileLabel}\`${path}\``;
+    const folder = path.slice(0, slash) || "/";
+    return `folder \`${folder}\`, file \`${path.slice(slash + 1)}\``;
+}
+
+export function formatLocalPathSource(filePath: string): string {
+    return formatPath(filePath, "Local file ");
+}
+
+export function describeSource(source: BackupSource): string {
+    return "directFilePath" in source
+        ? formatLocalPathSource(source.directFilePath)
+        : formatStorageKeySource(source.key, source);
+}
+
+function quoteS3Labels(text: string): string {
+    return text.replace(/S3\s*\[([^`\]]+)\]/g, "S3 [`$1`]");
+}
+
+/** CLI sources are already formatted. Also accept descriptions from earlier callers. */
 export function formatSource(source: string): string {
-    // 1. If it already has backticks around both folder and file, ensure S3 [label] also has backticks if present
-    if (source.includes("folder `") && source.includes("file `")) {
-        return source.replace(/S3\s*\[([^`\]]+)\]/g, "S3 [`$1`]");
+    if (source.startsWith("Local file `") || source.startsWith("folder `")) return source;
+    if (source.includes("folder `") && source.includes("file `")) return quoteS3Labels(source);
+    if (/^S3\s*\[[^\]]+\]\s+file `/.test(source)) return quoteS3Labels(source);
+
+    const s3 = source.match(/^S3\s*\[([^\]]+)\](?:\s*key)?\s*(?:\((.*?)\)|`([^`]+)`)$/);
+    if (s3) {
+        const label = s3[1]?.replaceAll("`", "").trim();
+        const path = (s3[2] ?? s3[3] ?? "").trim();
+        return `S3 [\`${label}\`] ${formatPath(path)}`;
     }
 
-    // 2. Handle S3 [label] (path) or S3 [label] `path` or S3 [label] key (path) or S3 [label] key `path`
-    const s3Match = source.match(/^S3\s*\[([^\]]+)\](?:\s*key)?\s*(?:\((.*?)\)|`([^`]+)`)$/);
-    if (s3Match) {
-        const s3Label = s3Match[1]?.replace(/`/g, "").trim();
-        const fullPath = (s3Match[2] ?? s3Match[3] ?? "").trim();
-        if (fullPath.includes("/")) {
-            const lastSlash = fullPath.lastIndexOf("/");
-            const folder = fullPath.slice(0, lastSlash);
-            const file = fullPath.slice(lastSlash + 1);
-            return `S3 [\`${s3Label}\`] folder \`${folder}\`, file \`${file}\``;
-        }
-        return `S3 [\`${s3Label}\`] file \`${fullPath}\``;
-    }
+    const folder = source.match(/^Folder(?:\s*path)?\s*(?:\((.*?)\)|`([^`]+)`)$/i);
+    if (folder) return formatPath((folder[1] ?? folder[2] ?? "").trim());
 
-    // 3. Handle Folder / Folder path (path) or `path`
-    const folderMatch = source.match(/^Folder(?:\s*path)?\s*(?:\((.*?)\)|`([^`]+)`)$/i);
-    if (folderMatch) {
-        const fullPath = (folderMatch[1] ?? folderMatch[2] ?? "").trim();
-        if (fullPath.includes("/")) {
-            const lastSlash = fullPath.lastIndexOf("/");
-            const folder = fullPath.slice(0, lastSlash);
-            const file = fullPath.slice(lastSlash + 1);
-            return `folder \`${folder}\`, file \`${file}\``;
-        }
-        return `file \`${fullPath}\``;
-    }
+    const local = source.match(/^Local\s*file\s*(?:\((.*?)\)|`([^`]+)`)$/i);
+    if (local) return `Local file \`${(local[1] ?? local[2] ?? "").trim()}\``;
 
-    // 4. Handle Local file (path) or `path`
-    const localMatch = source.match(/^Local\s*file\s*(?:\((.*?)\)|`([^`]+)`)$/i);
-    if (localMatch) {
-        const file = (localMatch[1] ?? localMatch[2] ?? "").trim();
-        return `Local file \`${file}\``;
-    }
+    const quoted = source.match(/^`([^`]+)`$/);
+    if (quoted) return formatPath(quoted[1]?.trim() ?? "");
 
-    // 5. If source is in backticks `...`
-    const backtickMatch = source.match(/^`([^`]+)`$/);
-    if (backtickMatch) {
-        const fullPath = backtickMatch[1]?.trim() ?? "";
-        if (fullPath.includes("/")) {
-            const lastSlash = fullPath.lastIndexOf("/");
-            const folder = fullPath.slice(0, lastSlash);
-            const file = fullPath.slice(lastSlash + 1);
-            return `folder \`${folder}\`, file \`${file}\``;
-        }
-        return `file \`${fullPath}\``;
+    const named = source.match(/^(.*?)\s*\((.*?)\)$/);
+    if (named) {
+        const prefix = quoteS3Labels(named[1]?.trim() ?? "");
+        const path = formatPath(named[2]?.trim() ?? "", "");
+        return prefix ? `${prefix} ${path}` : path;
     }
-
-    // 6. Generic prefix (path)
-    const genericMatch = source.match(/^(.*?)\s*\((.*?)\)$/);
-    if (genericMatch) {
-        let prefix = genericMatch[1]?.trim() ?? "";
-        if (prefix.includes("S3 [") && !prefix.includes("S3 [`")) {
-            prefix = prefix.replace(/S3\s*\[([^`\]]+)\]/g, "S3 [`$1`]");
-        }
-        const fullPath = genericMatch[2]?.trim() ?? "";
-        if (fullPath.includes("/")) {
-            const lastSlash = fullPath.lastIndexOf("/");
-            const folder = fullPath.slice(0, lastSlash);
-            const file = fullPath.slice(lastSlash + 1);
-            return prefix
-                ? `${prefix} folder \`${folder}\`, file \`${file}\``
-                : `folder \`${folder}\`, file \`${file}\``;
-        }
-        return prefix ? `${prefix} \`${fullPath}\`` : `\`${fullPath}\``;
-    }
-
-    // 7. Plain path with slashes
-    if (source.includes("/")) {
-        const clean = source.replace(/`/g, "").trim();
-        const lastSlash = clean.lastIndexOf("/");
-        const folder = clean.slice(0, lastSlash);
-        const file = clean.slice(lastSlash + 1);
-        return `folder \`${folder}\`, file \`${file}\``;
-    }
-
-    // 8. Ensure S3 [label] has backticks even if no match above
-    if (source.includes("S3 [") && !source.includes("S3 [`")) {
-        return source.replace(/S3\s*\[([^`\]]+)\]/g, "S3 [`$1`]");
-    }
-
+    if (source.includes("/")) return formatPath(source.replaceAll("`", "").trim());
+    if (source.includes("S3 [")) return quoteS3Labels(source);
     return source.includes("`") ? source : `\`${source}\``;
 }
 
 export function formatBackupReport(result: BackupResult, format: "markdown" | "text" = "markdown"): string {
     const icon = result.status === "success" ? "✅" : "❌";
     const gzipStr = result.gzip ? ", gzip" : "";
+    const heading = `${icon} **${result.dialect === "pg" ? "pg_dump" : "mysqldump"}** \`${result.database}\` (${result.mode} mode${gzipStr})`;
+    return formatPublication(heading, result, format);
+}
+
+function formatPublication(heading: string, result: BackupPublication, format: "markdown" | "text"): string {
     const dest = result.s3Label
         ? `S3 [\`${result.s3Label.replace(/`/g, "")}\`]`
         : result.destFolder
@@ -148,8 +142,8 @@ export function formatBackupReport(result: BackupResult, format: "markdown" | "t
 
     const outputFile = result.outputFile.includes("`") ? result.outputFile : `\`${result.outputFile}\``;
 
-    const lines: string[] = [
-        `${icon} **${result.dialect === "pg" ? "pg_dump" : "mysqldump"}** \`${result.database}\` (${result.mode} mode${gzipStr}) → ${dest}`,
+    const lines = [
+        `${heading} → ${dest}`,
         `- **Duration**: ${formatDuration(result.durationMs)}`,
         `- **Output**: ${outputFile}`,
     ];
@@ -185,18 +179,20 @@ export function formatBackupReport(result: BackupResult, format: "markdown" | "t
     return format === "text" ? stripMarkdown(markdown) : markdown;
 }
 
-export function report(result: BackupResult, format: OutputFormat): void {
+function printReport<T extends { status: "success" | "error" }>(
+    result: T, format: OutputFormat, render: (result: T, format: "markdown" | "text") => string,
+): void {
     if (format === "json") {
         console.log(JSON.stringify(result, null, 2));
         return;
     }
+    const text = render(result, format);
+    if (result.status === "error") console.error(text);
+    else console.log(text);
+}
 
-    const text = formatBackupReport(result, format);
-    if (result.status === "error") {
-        console.error(text);
-    } else {
-        console.log(text);
-    }
+export function report(result: BackupResult, format: OutputFormat): void {
+    printReport(result, format, formatBackupReport);
 }
 
 export interface RestoreResult {
@@ -232,103 +228,32 @@ export function formatRestoreReport(result: RestoreResult, format: "markdown" | 
 }
 
 export function reportRestore(result: RestoreResult, format: OutputFormat): void {
-    if (format === "json") {
-        console.log(JSON.stringify(result, null, 2));
-        return;
-    }
-
-    const text = formatRestoreReport(result, format);
-    if (result.status === "error") {
-        console.error(text);
-    } else {
-        console.log(text);
-    }
+    printReport(result, format, formatRestoreReport);
 }
 
-export interface N8nBackupResult {
-    status: "success" | "error";
+export interface N8nBackupResult extends BackupPublication {
     service: "n8n";
     container: string;
-    s3Label?: string;
-    destFolder?: string;
-    rolling: boolean;
     gzip?: boolean;
-    outputFile: string;
     workflowsCount?: number;
     credentialsCount?: number;
     decrypted?: boolean;
-    monthlyCreated?: string;
-    deletedDaily: string[];
-    deletedMonthly: string[];
-    durationMs: number;
-    error?: string;
 }
 
 export function formatN8nBackupReport(result: N8nBackupResult, format: "markdown" | "text" = "markdown"): string {
     const icon = result.status === "success" ? "✅" : "❌";
     const gzipStr = result.gzip === false ? ", uncompressed" : ", gzip";
     const encStr = result.decrypted ? ", decrypted" : ", encrypted";
-    const dest = result.s3Label
-        ? `S3 [\`${result.s3Label.replace(/`/g, "")}\`]`
-        : result.destFolder
-          ? `folder \`${result.destFolder.replace(/`/g, "")}\``
-          : "local folder";
-    const outputFile = result.outputFile.includes("`") ? result.outputFile : `\`${result.outputFile}\``;
-
     const itemsPart =
         result.workflowsCount !== undefined && result.credentialsCount !== undefined
             ? ` (${result.workflowsCount} workflows, ${result.credentialsCount} credentials${encStr}${gzipStr})`
             : ` (${gzipStr.slice(2)})`;
 
-    const lines: string[] = [
-        `${icon} **n8n** backup \`${result.container}\`${itemsPart} → ${dest}`,
-        `- **Duration**: ${formatDuration(result.durationMs)}`,
-        `- **Output**: ${outputFile}`,
-    ];
-
-    if (result.monthlyCreated) {
-        const monthly = result.monthlyCreated.includes("`") ? result.monthlyCreated : `\`${result.monthlyCreated}\``;
-        lines.push(`- **Monthly**: ${monthly} (created)`);
-    }
-
-    if (result.deletedDaily.length > 0) {
-        lines.push("");
-        lines.push(`🗑️  **Deleted daily files** (${result.deletedDaily.length}):`);
-        for (const f of result.deletedDaily) {
-            const formatted = f.includes("`") ? f : `\`${f}\``;
-            lines.push(`- ${formatted}`);
-        }
-    }
-
-    if (result.deletedMonthly.length > 0) {
-        lines.push("");
-        lines.push(`🗑️  **Deleted monthly files** (${result.deletedMonthly.length}):`);
-        for (const f of result.deletedMonthly) {
-            const formatted = f.includes("`") ? f : `\`${f}\``;
-            lines.push(`- ${formatted}`);
-        }
-    }
-
-    if (result.error) {
-        lines.push(`- **Error**: ${result.error}`);
-    }
-
-    const markdown = `\n${joinMarkdownLines(lines)}`;
-    return format === "text" ? stripMarkdown(markdown) : markdown;
+    return formatPublication(`${icon} **n8n** backup \`${result.container}\`${itemsPart}`, result, format);
 }
 
 export function reportN8n(result: N8nBackupResult, format: OutputFormat): void {
-    if (format === "json") {
-        console.log(JSON.stringify(result, null, 2));
-        return;
-    }
-
-    const text = formatN8nBackupReport(result, format);
-    if (result.status === "error") {
-        console.error(text);
-    } else {
-        console.log(text);
-    }
+    printReport(result, format, formatN8nBackupReport);
 }
 
 export interface N8nRestoreResult {
@@ -365,15 +290,5 @@ export function formatN8nRestoreReport(result: N8nRestoreResult, format: "markdo
 }
 
 export function reportN8nRestore(result: N8nRestoreResult, format: OutputFormat): void {
-    if (format === "json") {
-        console.log(JSON.stringify(result, null, 2));
-        return;
-    }
-
-    const text = formatN8nRestoreReport(result, format);
-    if (result.status === "error") {
-        console.error(text);
-    } else {
-        console.log(text);
-    }
+    printReport(result, format, formatN8nRestoreReport);
 }

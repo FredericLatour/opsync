@@ -1,28 +1,14 @@
-import { PassThrough, Readable } from "node:stream";
-import { createGunzip } from "node:zlib";
+import type { ReadableStreamDefaultReader, ReadableWritablePair } from "node:stream/web";
 import type { DbConfig } from "../config";
 import type { ContainerInfo } from "../docker";
-import { assertSafePathSegment } from "../files";
-import { backupFilenamePattern } from "../rolling";
-import type { StorageAdapter } from "../storage";
 import { buildRestoreCommand, type DatabaseDialect, resolveDbContainer, runDatabaseCommand, streamDatabaseRestore } from "./client";
 
-export interface BackupFileEntry {
-    key: string;
-    folder: string;
-    filename: string;
-    isGzip: boolean;
-}
+export { type BackupFileEntry, findLatestBackup, listBackups, listRootBackups, matchesBackupFilename } from "../catalog";
 
-export interface RestoreExecutionOptions {
+export type RestoreExecutionOptions = {
     targetDb: DbConfig;
-    /** Buffered SQL bytes (already prepared). Mutually exclusive with `sqlStream`. */
-    sqlData?: Uint8Array;
-    /** Streamed SQL bytes (already prepared). Mutually exclusive with `sqlData`. */
-    sqlStream?: ReadableStream<Uint8Array>;
-    localDir?: string;
     container?: string | ContainerInfo;
-}
+} & ({ sqlData: Uint8Array; sqlStream?: never } | { sqlStream: ReadableStream<Uint8Array>; sqlData?: never });
 
 const MYSQL_RESTORE_HEADER = new TextEncoder().encode(
     "SET autocommit=0;\nSET FOREIGN_KEY_CHECKS = 0;\nSET UNIQUE_CHECKS = 0;\n",
@@ -30,101 +16,6 @@ const MYSQL_RESTORE_HEADER = new TextEncoder().encode(
 const MYSQL_RESTORE_FOOTER = new TextEncoder().encode(
     "\nSET UNIQUE_CHECKS = 1;\nSET FOREIGN_KEY_CHECKS = 1;\nCOMMIT;\n",
 );
-
-export function matchesBackupFilename(
-    filename: string,
-    prefix: string,
-    extensions: string[] = [".sql", ".sql.gz"],
-): boolean {
-    if (!prefix) {
-        return extensions.some((ext) => filename.endsWith(ext));
-    }
-    return backupFilenamePattern(prefix, extensions).test(filename);
-}
-
-/**
- * Lists all daily and monthly backups, optionally matching a filename prefix.
- * Sorted chronologically descending (newest first).
- */
-export async function listBackups(
-    storage: StorageAdapter,
-    prefix = "",
-    folders: { daily?: string; monthly?: string } = {},
-    extensions: string[] = [".sql", ".sql.gz"],
-): Promise<BackupFileEntry[]> {
-    const dailyFolder = assertSafePathSegment(folders.daily ?? "daily", "Daily folder");
-    const monthlyFolder = assertSafePathSegment(folders.monthly ?? "monthly", "Monthly folder");
-
-    const [dailyList, monthlyList] = await Promise.all([
-        storage.list(`${dailyFolder}/`),
-        storage.list(`${monthlyFolder}/`),
-    ]);
-
-    const filterAndMap = (keys: string[], folder: string): BackupFileEntry[] => {
-        return keys
-            .filter((k) => {
-                const filename = k.startsWith(`${folder}/`) ? k.slice(folder.length + 1) : k;
-                return !filename.includes("/") && matchesBackupFilename(filename, prefix, extensions);
-            })
-            .sort()
-            .reverse()
-            .map((k) => {
-                const filename = k.startsWith(`${folder}/`) ? k.slice(folder.length + 1) : k;
-                return {
-                    key: k,
-                    folder,
-                    filename,
-                    isGzip: filename.endsWith(".gz"),
-                };
-            });
-    };
-
-    return [...filterAndMap(dailyList, dailyFolder), ...filterAndMap(monthlyList, monthlyFolder)];
-}
-
-/**
- * Lists root-level (non-rolling) backups matching the prefix and extensions.
- * Sorted chronologically descending (newest first).
- */
-export async function listRootBackups(
-    storage: StorageAdapter,
-    prefix = "",
-    extensions: string[] = [".sql", ".sql.gz"],
-): Promise<BackupFileEntry[]> {
-    const entries = await storage.list(prefix);
-    return entries
-        .filter((k) => !k.includes("/") && matchesBackupFilename(k, prefix, extensions))
-        .sort()
-        .reverse()
-        .map((k) => ({
-            key: k,
-            folder: "root",
-            filename: k,
-            isGzip: k.endsWith(".gz"),
-        }));
-}
-
-/**
- * Finds the latest backup key matching the prefix in the specified folder.
- */
-export async function findLatestBackup(
-    storage: StorageAdapter,
-    folder = "daily",
-    prefix = "",
-    extensions: string[] = [".sql", ".sql.gz"],
-): Promise<string | undefined> {
-    const safeFolder = assertSafePathSegment(folder, "Backup folder");
-    const list = await storage.list(`${safeFolder}/`);
-    const matching = list
-        .filter((k) => {
-            const filename = k.startsWith(`${safeFolder}/`) ? k.slice(safeFolder.length + 1) : k;
-            return !filename.includes("/") && matchesBackupFilename(filename, prefix, extensions);
-        })
-        .sort()
-        .reverse();
-
-    return matching[0];
-}
 
 /**
  * Detects gzip compression, decompresses if necessary, and wraps the SQL with
@@ -134,6 +25,7 @@ export function prepareRestoreSql(rawBytes: Uint8Array, dialect: DatabaseDialect
     const isGzip = rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b;
     const sqlBytes = isGzip ? Bun.gunzipSync(Buffer.from(rawBytes)) : rawBytes;
 
+    if (!sqlBytes.byteLength) throw new Error("SQL backup is empty.");
     if (dialect === "pg") return sqlBytes;
 
     const totalLength = MYSQL_RESTORE_HEADER.length + sqlBytes.length + MYSQL_RESTORE_FOOTER.length;
@@ -153,86 +45,60 @@ export function prepareRestoreSqlStream(
     rawStream: ReadableStream<Uint8Array>,
     dialect: DatabaseDialect = "mysql",
 ): ReadableStream<Uint8Array> {
-    const output = new PassThrough();
-
-    (async () => {
-        const reader = rawStream.getReader();
-        const peekChunks: Uint8Array[] = [];
-        let peekBytes = 0;
-
-        try {
-            while (peekBytes < 2) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value && value.byteLength > 0) {
-                    peekChunks.push(value);
-                    peekBytes += value.byteLength;
-                }
-            }
-
-            const firstTwo = new Uint8Array(Math.min(2, peekBytes));
-            let copied = 0;
-            for (const c of peekChunks) {
-                for (let i = 0; i < c.length && copied < 2; i++) {
-                    firstTwo[copied++] = c[i] ?? 0;
-                }
-            }
-            const isGzip = copied === 2 && firstTwo[0] === 0x1f && firstTwo[1] === 0x8b;
-
-            if (dialect === "mysql") {
-                output.write(MYSQL_RESTORE_HEADER);
-            }
-
-            if (isGzip) {
-                const gunzip = createGunzip();
-                const gunzipDone = new Promise<void>((resolve, reject) => {
-                    gunzip.on("data", (chunk: Buffer) => {
-                        if (!output.write(chunk)) {
-                            gunzip.pause();
-                            output.once("drain", () => gunzip.resume());
-                        }
-                    });
-                    gunzip.once("end", resolve);
-                    gunzip.once("error", reject);
-                });
-
-                for (const c of peekChunks) {
-                    if (!gunzip.write(c)) await new Promise<void>((r) => gunzip.once("drain", r));
-                }
-                while (true) {
-                    const { done, value } = await reader.read();
+    const raw = rawStream.getReader();
+    let payload: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let started = false;
+    let cancelled = false;
+    return new ReadableStream<Uint8Array>({
+        async start() {
+            // Peek across arbitrary boundaries, then feed the same bytes through
+            // the decoder. Cancellation must also interrupt a pending first read.
+            const chunks: Uint8Array[] = [];
+            let size = 0;
+            try {
+                while (size < 2 && !cancelled) {
+                    const { done, value } = await raw.read();
                     if (done) break;
-                    if (value && value.byteLength > 0) {
-                        if (!gunzip.write(value)) await new Promise<void>((r) => gunzip.once("drain", r));
-                    }
+                    if (value.length) chunks.push(value);
+                    size += value.length;
                 }
-                gunzip.end();
-                await gunzipDone;
-            } else {
-                for (const c of peekChunks) {
-                    if (!output.write(c)) await new Promise<void>((r) => output.once("drain", r));
-                }
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (value && value.byteLength > 0) {
-                        if (!output.write(value)) await new Promise<void>((r) => output.once("drain", r));
-                    }
-                }
+            } finally {
+                raw.releaseLock();
             }
-
-            if (dialect === "mysql") {
-                output.write(MYSQL_RESTORE_FOOTER);
+            if (cancelled) return;
+            const gzip = chunks[0]?.[0] === 0x1f && (chunks[0]?.[1] ?? chunks[1]?.[0]) === 0x8b;
+            const replay = new TransformStream<Uint8Array, Uint8Array>({
+                start(controller) {
+                    for (const chunk of chunks) controller.enqueue(chunk);
+                },
+            });
+            const bytes = rawStream.pipeThrough(replay);
+            // DecompressionStream accepts BufferSource, including every chunk passed here.
+            const decoded = gzip
+                ? bytes.pipeThrough(new DecompressionStream("gzip") as ReadableWritablePair<Uint8Array, Uint8Array>)
+                : bytes;
+            payload = decoded.getReader();
+        },
+        async pull(controller) {
+            if (!payload) return;
+            const { done, value } = await payload.read();
+            if (cancelled) return;
+            if (done) {
+                if (!started) throw new Error("SQL backup is empty.");
+                if (dialect === "mysql") controller.enqueue(MYSQL_RESTORE_FOOTER);
+                controller.close();
+                return;
             }
-            output.end();
-        } catch (err) {
-            output.destroy(err instanceof Error ? err : new Error(String(err)));
-        } finally {
-            reader.releaseLock();
-        }
-    })();
-
-    return Readable.toWeb(output) as unknown as ReadableStream<Uint8Array>;
+            if (!value.length) return;
+            if (!started && dialect === "mysql") controller.enqueue(MYSQL_RESTORE_HEADER);
+            started = true;
+            controller.enqueue(value);
+        },
+        cancel(reason) {
+            cancelled = true;
+            return payload ? payload.cancel(reason) : raw.cancel(reason);
+        },
+    });
 }
 
 /** Execute the selected native importer; input already has any backend-specific preparation. */

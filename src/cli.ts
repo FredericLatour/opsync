@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { version } from "../package.json";
-import { initializeCliContext } from "./commands/context";
+import { ActionCancelled, initializeCliContext } from "./commands/context";
 import { registerDbCommands } from "./commands/db/index";
 import { registerN8nCommands } from "./commands/n8n/index";
 
@@ -20,6 +20,10 @@ registerN8nCommands(program);
 try {
     await program.parseAsync();
 } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
+    if (error instanceof ActionCancelled) {
+        console.log(error.message);
+    } else {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+    }
 }

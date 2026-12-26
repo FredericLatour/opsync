@@ -81,3 +81,40 @@ it("keeps MySQL secrets out of argv, avoids password prompts, enables --hex-blob
         expect(buildRestoreCommand(db, "override").argv).toContain("override");
     }
 });
+
+describe("dump scope", () => {
+    for (const dialect of ["mysql", "pg"] as const) {
+        const db = DbConfigSchema.parse({ ...connection, dialect });
+        it(`rejects empty and fully excluded ${dialect} selections before export`, () => {
+            for (const tables of [[], [""], [",  ,"], ["users"]]) {
+                expect(() => buildDumpCommand(db, { mode: "full", tables, ignoreTables: ["users"] })).toThrow(/table/i);
+            }
+            expect(() => buildDumpCommand(db, { mode: "full" })).not.toThrow();
+        });
+        it(`honors exclusions with explicit ${dialect} tables`, () => {
+            const args = buildDumpCommand(db, { mode: "full", tables: ["items,other"], ignoreTables: ["other"] }).argv;
+            if (dialect === "mysql") {
+                expect(args).toContain("items");
+                expect(args).not.toContain("other");
+            } else {
+                expect(args.filter((_, i) => args[i - 1] === "--table")).toEqual(['"items"']);
+            }
+        });
+    }
+
+    it("scopes MySQL schema objects to the selected mode and tables", () => {
+        const db = DbConfigSchema.parse(connection);
+        const data = buildDumpCommand(db, { mode: "data" }).argv;
+        expect(data).toContain("--no-create-info");
+        expect(data).toContain("--skip-triggers");
+        expect(data).not.toContain("--routines");
+        for (const mode of ["full", "schema"] as const) {
+            const whole = buildDumpCommand(db, { mode }).argv;
+            expect(whole).toContain("--routines");
+            expect(whole).not.toContain("--skip-triggers");
+            const partial = buildDumpCommand(db, { mode, tables: ["items"] }).argv;
+            expect(partial).not.toContain("--routines");
+            expect(partial).not.toContain("--skip-triggers");
+        }
+    });
+});

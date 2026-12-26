@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+    describeSource,
     formatDuration,
     formatSource,
     formatBackupReport,
@@ -34,6 +35,21 @@ describe("formatDuration", () => {
 });
 
 describe("formatSource", () => {
+    it("keeps quoted S3 labels when formatting a legacy key in Markdown and text", () => {
+        const result = {
+            status: "success" as const, targetEnv: "local", database: "app", durationMs: 200,
+            source: "S3 [`backup`] key (daily/app.sql)",
+        };
+        expect(formatRestoreReport(result)).toContain("S3 [`backup`] folder `daily`, file `app.sql`");
+        expect(formatRestoreReport(result, "text")).toContain("Source: S3 [backup] folder daily, file app.sql");
+    });
+
+    it("preserves the root directory for a direct backup path", () => {
+        const source = describeSource({ directFilePath: "/app.sql" });
+        expect(source).toBe("folder `/`, file `app.sql`");
+        expect(formatSource(source)).toBe(source);
+    });
+
     it("wraps folder and filename in backticks when path contains slashes", () => {
         expect(formatSource("daily/no_activity_log_2026_09_20.sql")).toBe("folder `daily`, file `no_activity_log_2026_09_20.sql`");
         expect(formatSource("no_activity_log_2026_09_20.sql")).toBe("`no_activity_log_2026_09_20.sql`");

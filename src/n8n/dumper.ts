@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { $ } from "bun";
-import { buildPrefix } from "../db/dumper";
+import { backupFilename } from "../catalog";
 import { type ContainerInfo, dockerExecArgs, n8nExportScript, resolveContainer, runDocker } from "../docker";
 import { createPrivateFile } from "../files";
 
@@ -40,14 +40,7 @@ export interface N8nDumpResult {
     gzip: boolean;
 }
 
-/** Format a Date as YYYY_MM_DD_HH_MM_SS (matching the shell script convention). */
-export function formatTimestamp(d: Date = new Date()): string {
-    return d
-        .toISOString()
-        .replace("T", "_")
-        .replace(/[-:]/g, "_")
-        .replace(/\.\d+Z$/, "");
-}
+export { formatTimestamp } from "../catalog";
 
 /**
  * Packs workflows.json, credentials.json, and manifest.json into a .tar.gz (or .tar) archive.
@@ -96,10 +89,7 @@ export async function dumpN8n(opts: N8nDumpOptions): Promise<N8nDumpResult> {
     const credentialsParsed = await exportItems("credentials");
 
     // Staging and packaging
-    const timeStr = formatTimestamp(new Date());
-    const prefix = buildPrefix({ filePrefix: opts.prefix, database: "n8n" });
-    const ext = gzip ? ".tar.gz" : ".tar";
-    const archiveFilename = `${prefix}${timeStr}_${crypto.randomUUID().slice(0, 8)}${ext}`;
+    const archiveFilename = backupFilename(opts.prefix ?? "n8n", "tar", gzip);
 
     await mkdir(opts.localDir, { recursive: true, mode: 0o700 });
     const stagingDir = await mkdtemp(join(opts.localDir, "staging_"));

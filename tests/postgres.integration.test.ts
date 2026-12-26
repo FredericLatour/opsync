@@ -166,6 +166,38 @@ describe.skipIf(!container)("PostgreSQL native round trips", () => {
         }
     });
 
+    it.skipIf(!s3Fixture)("streams a multipart gzip backup through both S3 CLI commands", async () => {
+        if (!s3Fixture) return;
+        const config = join(directory, "stream.toml");
+        const storage = new S3Storage(s3Fixture, tag);
+        const section = (name: string, fields: Record<string, unknown>) =>
+            [`[${name}]`, ...Object.entries(fields).map(([k, v]) => `${k} = ${JSON.stringify(v)}`)].join("\n");
+        await Bun.write(config, [
+            section("db.src", { ...source, container }), section("db.dst", { ...target, container }),
+            section("s3.local", s3Fixture), section("backup_s3", { s3: "local", prefix: tag, tmp_dir: directory }),
+        ].join("\n"));
+        async function cli(...args: string[]) {
+            const proc = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"),
+                "--config", config, "db", ...args, "--format=json"], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+            const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+            expect(code, err || out).toBe(0);
+            const result = JSON.parse(out);
+            expect(result.status).toBe("success");
+            return result;
+        }
+        try {
+            await query(source, "CREATE TABLE bulk AS SELECT i, md5(i::text) AS value FROM generate_series(1,600000) i");
+            const backup = await cli("backup-s3", "src", "--tables", "bulk");
+            const stat = await new Bun.S3Client(s3Fixture).file(`${tag}/${backup.outputFile}`).stat();
+            expect(stat.size).toBeGreaterThan(10 * 1024 * 1024);
+            await cli("restore-s3", "dst", "--latest", "--file-prefix", "bulk", "--yes");
+            expect(await query(target, "SELECT count(*), count(*) FILTER (WHERE value IS DISTINCT FROM md5(i::text)) FROM bulk")).toBe("600000|0");
+        } finally {
+            await query(source, "DROP TABLE IF EXISTS bulk");
+            for (const key of await storage.list("")) await storage.delete(key);
+        }
+    }, 60000);
+
     it("loads data-only dumps into an existing empty schema", async () => {
         await restoreFile((await exportDatabase("schema")).finalPath);
         await restoreFile((await exportDatabase("data")).finalPath);
