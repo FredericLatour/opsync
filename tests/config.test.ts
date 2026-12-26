@@ -1,15 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { unlink } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { APP_CONFIG, getDefaultConfigPaths, loadSettings } from "../src/config";
 
 const TEST_FILE = join(process.cwd(), "test-config.toml");
 
-afterEach(async () => {
-    try {
-        await unlink(TEST_FILE);
-    } catch {}
-});
+afterEach(() => rm(TEST_FILE, { force: true }));
 
 describe("loadSettings", () => {
     it("returns 'success' with valid content", async () => {

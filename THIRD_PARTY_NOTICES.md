@@ -4,10 +4,10 @@ Opsync source is MIT licensed. Release executables bundle the following librarie
 their original notices are reproduced below. Development-only packages remain
 subject to their licenses in the lockfile/package distributions.
 
-The executable also embeds Bun 1.4.5. Bun and its linked components have their own
+The executable also embeds Bun 1.5.0. Bun and its linked components have their own
 licenses, including JavaScriptCore/WebKit under LGPL. See the versioned
-[Bun license and dependency notices](https://github.com/oven-sh/bun/blob/bun-v1.4.5/LICENSE.md)
-and [Bun source](https://github.com/oven-sh/bun/tree/bun-v1.4.5).
+[Bun license and dependency notices](https://github.com/oven-sh/bun/blob/bun-v1.5.0/LICENSE.md)
+and [Bun source](https://github.com/oven-sh/bun/tree/bun-v1.5.0).
 To use a modified runtime, follow Bun's linked WebKit/rebuild instructions, then
 run Opsync's source with that runtime or rebuild using `bun run build`.
 The Opsync source, lockfile and build scripts are included in the release tag's
